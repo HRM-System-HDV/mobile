@@ -332,7 +332,7 @@ class ScheduleService {
 
           return ShiftDetail(
             id: s.id,
-            shiftName: templateNames[s.templateId] ?? s.templateId,
+            shiftName: templateNames[s.templateId] ?? 'Ca làm việc',
             startTime: s.scheduledStart,
             endTime: s.scheduledEnd,
             hours: hours,

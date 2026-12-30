@@ -9,6 +9,7 @@ import '../../core/state/user_scope.dart';
 import '../../core/models/user.dart';
 import '../../core/network/api_client.dart';
 import '../../core/services/notification_service.dart';
+import '../../core/services/attendance_wifi.dart';
 import '../../core/utils/image_helper.dart';
 import '../../core/utils/date_format.dart';
 import '../schedule/schedule.dart';
@@ -53,6 +54,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String? _tasksError;
   String? _hardwareBssid;
   String? _hardwareSsid;
+  bool _usingSimulatorWifi = false;
 
   /// Đơn giá giờ công chỉ có trong hồ sơ nhân sự
   /// (GET /api/employees/:employeeId), token user không có trường này.
@@ -74,6 +76,18 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _fetchHardwareWifi() async {
+    final wifi = AttendanceWifi();
+    if (await wifi.isSimulatorTestMode) {
+      final network = await wifi.read();
+      if (mounted) {
+        setState(() {
+          _usingSimulatorWifi = true;
+          _hardwareBssid = network['bssid'];
+          _hardwareSsid = network['ssid'];
+        });
+      }
+      return;
+    }
     try {
       final bssid = await _networkInfo.getWifiBSSID();
       final ssid = await _networkInfo.getWifiName();
@@ -614,6 +628,10 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
     return Column(children: [
+      if (_usingSimulatorWifi) const Padding(
+        padding: EdgeInsets.only(bottom: 8),
+        child: Text('Wi-Fi mô phỏng — chỉ dùng kiểm thử trên Simulator', style: TextStyle(color: AppColors.warningDark, fontSize: 12)),
+      ),
       attendanceControl,
       if (_checkedInShift != null && _employeeId.isNotEmpty)
         DoubleAttendanceButton(
@@ -837,7 +855,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             ScaffoldMessenger.of(context).showSnackBar(
                               SnackBar(
                                 backgroundColor: AppColors.error,
-                                content: Text('❌ Chấm công thất bại: $e'),
+                                content: Text(e is ApiException ? e.message : 'Chấm công thất bại. Vui lòng thử lại.'),
                               ),
                             );
                           }
@@ -1105,7 +1123,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
                         backgroundColor: AppColors.error,
-                        content: Text('❌ Chấm công ra ca thất bại: $e'),
+                        content: Text(e is ApiException ? e.message : 'Chấm công ra ca thất bại. Vui lòng thử lại.'),
                       ),
                     );
                   }

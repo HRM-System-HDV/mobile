@@ -14,9 +14,15 @@ class AttendanceRepository {
       : api = api ?? ApiClient(),
         wifi = wifi ?? AttendanceWifi();
 
+  Future<Map<String, String>> _attendanceNetwork() async {
+    final config = await getConfig();
+    if (config['requireWifi'] == false) return {};
+    return wifi.read();
+  }
+
   Future<AttendanceModel> checkInWithDeviceWifi(
       {required String employeeId, required String shiftId}) async {
-    final network = await wifi.read();
+    final network = await _attendanceNetwork();
     return checkIn(
         employeeId: employeeId,
         shiftId: shiftId,
@@ -26,7 +32,7 @@ class AttendanceRepository {
 
   Future<AttendanceModel> checkOutWithDeviceWifi(
       {required String employeeId, required String shiftId}) async {
-    final network = await wifi.read();
+    final network = await _attendanceNetwork();
     return checkOut(
         employeeId: employeeId,
         shiftId: shiftId,
@@ -35,7 +41,7 @@ class AttendanceRepository {
   }
 
   Future<void> doubleAttendanceWithDeviceWifi({required String employeeId, required String shiftId, required String nextShiftId}) async {
-    final network = await wifi.read();
+    final network = await _attendanceNetwork();
     await api.postJson('/api/attendance/double', {
       'employeeId': employeeId,
       'shiftId': shiftId,

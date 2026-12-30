@@ -31,6 +31,7 @@ GeneralShiftModel _shift(StaffInShift staff) => GeneralShiftModel(
       endTime: '15:00',
       status: 'in_progress',
       staffList: [staff],
+      staffCount: 1,
     );
 
 GeneralDayModel _day(GeneralShiftModel shift) =>
