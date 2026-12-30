@@ -10,7 +10,9 @@ import 'shift_repository.dart';
 export 'schedule_service.dart';
 
 class ScheduleScreen extends StatefulWidget {
-  const ScheduleScreen({super.key});
+  const ScheduleScreen({super.key, this.repository});
+
+  final ShiftRepository? repository;
 
   @override
   State<ScheduleScreen> createState() => _ScheduleScreenState();
@@ -30,7 +32,12 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   // Set lưu các ngày đang được mở rộng (expanded)
   final Set<String> _expandedDays = {};
   List<ApiShiftModel> _apiShifts = [];
-  String? _loadedUserId;
+  Map<String, String> _templateNames = const {};
+  late final ShiftRepository _repository = widget.repository ?? ShiftRepository();
+  String? _employeeId;
+  int _loadVersion = 0;
+  bool _loading = false;
+  String? _loadError;
 
   @override
   void initState() {
@@ -43,29 +50,58 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final user = UserScope.currentUser(context);
-    final uid = user?.id ?? user?.email ?? '';
-    if (_loadedUserId != uid) {
-      _loadedUserId = uid;
-      _loadShifts(employeeId: uid.isNotEmpty ? uid : null);
+    final employeeId = user?.employeeId?.trim() ?? '';
+    if (_employeeId != employeeId) {
+      _employeeId = employeeId;
+      _apiShifts = [];
+      _templateNames = const {};
+      _loadShifts();
     }
   }
 
-  Future<void> _loadShifts({String? employeeId}) async {
+  Future<void> _loadShifts() async {
+    final employeeId = _employeeId;
+    final version = ++_loadVersion;
+    if (employeeId == null || employeeId.isEmpty) {
+      setState(() {
+        _loading = false;
+        _loadError = 'Tài khoản chưa liên kết hồ sơ nhân viên.';
+      });
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _loadError = null;
+    });
     try {
-      final shifts = await ShiftRepository().getShifts(employeeId: employeeId);
-      // Gán vô điều kiện kể cả rỗng để hiện empty-state, không giữ mock.
-      if (mounted) {
-        setState(() {
-          _apiShifts = shifts;
-        });
+      final shifts = await _repository.getShifts(employeeId: employeeId);
+      if (!mounted || version != _loadVersion) return;
+      var templateNames = _templateNames;
+      if (shifts.isNotEmpty) {
+        try {
+          final templates = await _repository.getTemplates();
+          templateNames = {};
+          for (final template in templates) {
+            final id = template['id']?.toString() ?? '';
+            final name = template['name']?.toString().trim() ?? '';
+            if (id.isNotEmpty && name.isNotEmpty) templateNames[id] = name;
+          }
+        } catch (_) {
+          // Lịch vẫn hiển thị nếu không tải được danh mục ca.
+        }
       }
+      if (!mounted || version != _loadVersion) return;
+      setState(() {
+        _apiShifts = shifts;
+        _templateNames = templateNames;
+        _loading = false;
+      });
     } catch (_) {
-      // Chỉ dùng API thật: khi lỗi/offline giữ danh sách rỗng để hiện empty-state.
-      if (mounted) {
-        setState(() {
-          _apiShifts = [];
-        });
-      }
+      if (!mounted || version != _loadVersion) return;
+      setState(() {
+        _loading = false;
+        _loadError = 'Không tải được lịch làm việc. Kéo xuống để thử lại.';
+      });
     }
   }
 
@@ -77,9 +113,10 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     return '$offset tuần sau';
   }
 
-  String _getWeekRange(int offset) {
+  String _getWeekRange(int offset, {bool short = false}) {
     final monday = _thisWeekMonday.add(Duration(days: offset * 7));
     final sunday = monday.add(const Duration(days: 6));
+    if (short) return '${vnDate(monday).substring(0, 5)} – ${vnDate(sunday).substring(0, 5)}';
     return '${vnDate(monday)} - ${vnDate(sunday)}';
   }
 
@@ -87,6 +124,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     return ScheduleService.getWeekDataWithApi(
       offset: offset,
       apiShifts: _apiShifts,
+      templateNames: _templateNames,
     );
   }
 
@@ -131,42 +169,47 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Row(
-                  children: [
-                    const Text(
-                      'Chọn tuần làm việc:',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.bold,
-                        color: AppColors.textPrimary,
-                      ),
-                    ),
-                    if (_weekOffset != 0) ...[
-                      const SizedBox(width: 8),
-                      GestureDetector(
-                        onTap: () => _selectWeek(0),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
-                          decoration: BoxDecoration(
-                            color: AppColors.primary.withValues(alpha: 0.12),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: const Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              FaIcon(FontAwesomeIcons.rotateLeft, size: 12, color: AppColors.primary),
-                              SizedBox(width: 4),
-                              Text(
-                                'Về tuần này',
-                                style: TextStyle(color: AppColors.primary, fontSize: 11, fontWeight: FontWeight.bold),
-                              ),
-                            ],
-                          ),
+                Expanded(
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      const Text(
+                        'Chọn tuần làm việc:',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.bold,
+                          color: AppColors.textPrimary,
                         ),
                       ),
+                      if (_weekOffset != 0) ...[
+                        GestureDetector(
+                          onTap: () => _selectWeek(0),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                            decoration: BoxDecoration(
+                              color: AppColors.primary.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                FaIcon(FontAwesomeIcons.rotateLeft, size: 12, color: AppColors.primary),
+                                SizedBox(width: 4),
+                                Text(
+                                  'Về tuần này',
+                                  style: TextStyle(color: AppColors.primary, fontSize: 11, fontWeight: FontWeight.bold),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
+                const SizedBox(width: 8),
                 Container(
                   decoration: BoxDecoration(
                     color: Colors.white,
@@ -225,21 +268,19 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
             const SizedBox(height: 20),
 
             // 2. Danh sách phân ca chi tiết theo ngày
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Flexible(
-                  child: Text(
-                    'Lịch phân ca: ${_getWeekTitle(_weekOffset)}',
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
-                      color: AppColors.textPrimary,
-                    ),
+                Text(
+                  'Lịch phân ca: ${_getWeekTitle(_weekOffset)}',
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                    color: AppColors.textPrimary,
                   ),
                 ),
-                const SizedBox(width: 8),
                 Text(
                   _getWeekRange(_weekOffset),
                   style: const TextStyle(fontSize: 12, color: AppColors.textSecondary, fontWeight: FontWeight.w500),
@@ -249,6 +290,11 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
             const SizedBox(height: 12),
 
             // 3. Accordion List of Days
+            if (_loading)
+              const Center(child: CircularProgressIndicator())
+            else if (_loadError != null)
+              Text(_loadError!, style: const TextStyle(color: AppColors.error))
+            else
             ListView.separated(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
@@ -270,7 +316,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
 
   Widget _buildWeekTabItem(int offset, {required bool isSelected}) {
     final title = _getWeekTitle(offset);
-    final range = _getWeekRange(offset);
+    final range = _getWeekRange(offset, short: true);
 
     return Expanded(
       child: InkWell(
@@ -410,7 +456,10 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
                             Text(
                               '${dayModel.dayOfWeek}, ${toVnDate(dayModel.date)}',
@@ -421,7 +470,6 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                               ),
                             ),
                             if (dayModel.isToday) ...[
-                              const SizedBox(width: 6),
                               Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
                                 decoration: BoxDecoration(
@@ -526,13 +574,15 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Text(
                           shift.shiftName,
                           style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: AppColors.textPrimary),
                         ),
-                        const SizedBox(width: 8),
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
                           decoration: BoxDecoration(
@@ -551,19 +601,24 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                       children: [
                         const FaIcon(FontAwesomeIcons.clock, size: 14, color: AppColors.primary),
                         const SizedBox(width: 4),
-                        Text(
-                          shift.timeRange,
-                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
+                        Flexible(
+                          child: Text(
+                            shift.timeRange,
+                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
+                          ),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      shift.role.isNotEmpty
-                          ? '${shift.role} • Chi nhánh: ${shift.branch}'
-                          : (shift.branch.isNotEmpty ? 'Chi nhánh: ${shift.branch}' : ''),
-                      style: const TextStyle(color: AppColors.textSecondary, fontSize: 11),
-                    ),
+                    if (shift.role.isNotEmpty || shift.branch.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        [
+                          if (shift.role.isNotEmpty) shift.role,
+                          if (shift.branch.isNotEmpty) 'Chi nhánh: ${shift.branch}',
+                        ].join(' • '),
+                        style: const TextStyle(color: AppColors.textSecondary, fontSize: 11),
+                      ),
+                    ],
                   ],
                 ),
               ),

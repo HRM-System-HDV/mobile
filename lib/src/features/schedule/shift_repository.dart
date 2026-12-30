@@ -205,6 +205,11 @@ class ShiftRepository {
     return list.whereType<Map<String, dynamic>>().toList();
   }
 
+  Future<List<Map<String, dynamic>>> getShiftSummary() async {
+    final data = await api.getJson('/api/shifts/summary');
+    return (data as List).cast<Map<String, dynamic>>();
+  }
+
   Future<Map<String, dynamic>> createTemplate(Map<String, dynamic> payload) async {
     final res = await api.postJson('/api/shift-templates', payload);
     return res is Map<String, dynamic> ? res : {};

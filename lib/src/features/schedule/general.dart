@@ -3,9 +3,7 @@ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:go_router/go_router.dart';
 import '../../core/constants/colors.dart';
 import '../../core/network/api_client.dart';
-import '../../core/state/branch_scope.dart';
 import '../../core/state/user_scope.dart';
-import '../../core/widgets/branch_selector.dart';
 import '../../core/widgets/week_strip.dart';
 import '../../core/utils/date_format.dart';
 import '../attendance/attendance_repository.dart';
@@ -56,6 +54,7 @@ class GeneralShiftModel {
   final String endTime;
   final String status; // 'active', 'upcoming', 'completed'
   final List<StaffInShift> staffList;
+  final int staffCount;
 
   const GeneralShiftModel({
     required this.id,
@@ -64,11 +63,11 @@ class GeneralShiftModel {
     required this.endTime,
     required this.status,
     required this.staffList,
+    required this.staffCount,
   });
 
   String get timeRange =>
       (startTime.isEmpty || endTime.isEmpty) ? '—' : '$startTime - $endTime';
-  int get staffCount => staffList.length;
 }
 
 class GeneralDayModel {
@@ -86,17 +85,20 @@ class GeneralDayModel {
 }
 
 class GeneralScheduleScreen extends StatefulWidget {
-  const GeneralScheduleScreen({super.key});
+  const GeneralScheduleScreen({super.key, this.api});
+
+  final ApiClient? api;
 
   @override
   State<GeneralScheduleScreen> createState() => _GeneralScheduleScreenState();
 }
 
 class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
-  final ShiftRepository _shiftRepo = ShiftRepository();
-  final EmployeeRepository _empRepo = EmployeeRepository();
-  final AttendanceRepository _attRepo = AttendanceRepository();
+  late final ShiftRepository _shiftRepo = ShiftRepository(api: widget.api);
+  late final EmployeeRepository _empRepo = EmployeeRepository(api: widget.api);
+  late final AttendanceRepository _attRepo = AttendanceRepository(api: widget.api);
   List<ApiShiftModel> _apiShifts = [];
+  List<Map<String, dynamic>> _shiftSummary = [];
   List<Map<String, dynamic>> _apiEmployees = [];
   List<Map<String, dynamic>> _apiTemplates = [];
   // Ngưỡng cho phép vào ca muộn (phút); backend mặc định 0, giá trị thật lấy
@@ -107,6 +109,8 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
   // thuộc về màn "Cấu hình chấm công" (PUT /api/attendance/config).
   int _checkoutWindowMinutes = 60;
   String? _loadedBranchId;
+  String? _loadedUserId;
+  int _loadVersion = 0;
   String? _loadError;
 
   // Offset tuần so với tuần hiện tại (0: Tuần này, -1: Tuần trước, 1: Tuần sau, -2, 2, ...)
@@ -132,20 +136,35 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final branch = BranchScope.selectedBranch(context);
-    if (_loadedBranchId != branch?.id) {
-      _loadedBranchId = branch?.id;
+    final user = UserScope.currentUser(context);
+    final branchId = user?.isManager == true ? user?.assignedBranchId : null;
+    if (_loadVersion == 0 || _loadedBranchId != branchId || _loadedUserId != user?.id) {
+      _loadedUserId = user?.id;
+      _shiftSummary = [];
+      _loadedBranchId = branchId;
+      _apiShifts = [];
+      _apiEmployees = [];
+      _apiTemplates = [];
+      _loadError = null;
       _loadGeneralData();
     }
   }
 
   Future<void> _loadGeneralData() async {
-    final branch = BranchScope.read(context)?.notifier?.value;
+    final branchId = _loadedBranchId;
+    final version = ++_loadVersion;
     try {
       final results = await Future.wait([
-        _empRepo.getEmployees(),
-        _shiftRepo.getShifts(branchId: branch?.id),
-        _shiftRepo.getTemplates(),
+        _empRepo.getEmployees(branchId: branchId).catchError(
+          (Object _) => <Map<String, dynamic>>[],
+        ),
+        _shiftRepo.getShifts(branchId: branchId).catchError(
+          (Object _) => <ApiShiftModel>[],
+        ),
+        _shiftRepo.getTemplates().catchError(
+          (Object _) => <Map<String, dynamic>>[],
+        ),
+        _shiftRepo.getShiftSummary(),
       ]);
       // Cấu hình chấm công là dữ liệu phụ: lỗi đọc cấu hình không được làm hỏng
       // cả màn lịch, nhưng vẫn phải báo ra chứ không lặng lẽ dùng mặc định.
@@ -156,20 +175,21 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
       } catch (e) {
         configError = e is ApiException ? e.message : 'Không đọc được cấu hình chấm công';
       }
-      if (!mounted) return;
+      if (!mounted || version != _loadVersion) return;
       final grace = cfg['gracePeriodMinutes'];
       final window = cfg['checkoutWindowMinutes'];
       setState(() {
         _apiEmployees = (results[0] as List).cast<Map<String, dynamic>>();
         _apiShifts = (results[1] as List).cast<ApiShiftModel>();
         _apiTemplates = (results[2] as List).cast<Map<String, dynamic>>();
+        _shiftSummary = (results[3] as List).cast<Map<String, dynamic>>();
         if (grace is int) _gracePeriodMinutes = grace;
         // API cũ chưa trả trường này thì giữ 60 phút theo mặc định backend.
         if (window is int) _checkoutWindowMinutes = window;
         _loadError = configError;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || version != _loadVersion) return;
       // Giữ dữ liệu lần trước và báo lỗi, không âm thầm hiện lịch trống.
       setState(() => _loadError =
           e is ApiException ? e.message : 'Không tải được lịch làm việc');
@@ -236,130 +256,55 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
     return 'in_progress';
   }
 
-  bool _matchesShiftTemplate(String val, String templateName, String templateId) {
-    if (val.isEmpty || val == 'Nghỉ' || val == 'off') return false;
-    final cleanVal = val.trim().toLowerCase();
-    final cleanTName = templateName.trim().toLowerCase();
-    final cleanTId = templateId.trim().toLowerCase();
-
-    if (cleanVal == 't1' || cleanVal == 'st-1') return cleanTName.contains('sáng');
-    if (cleanVal == 't2' || cleanVal == 'st-2') return cleanTName.contains('chiều');
-    if (cleanVal == 't3' || cleanVal == 'st-3') return cleanTName.contains('tối');
-    if (cleanVal == 't4' || cleanVal == 'st-4') return cleanTName.contains('hành chính');
-
-    return cleanVal == cleanTName ||
-        cleanVal == cleanTId ||
-        cleanVal.contains(cleanTName) ||
-        cleanTName.contains(cleanVal);
-  }
-
   List<GeneralDayModel> _getGeneralWeekData(int offset) {
     final monday = _thisWeekMonday.add(Duration(days: offset * 7));
-    final List<String> dayShortNames = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+    const dayNames = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+    final names = {
+      for (final template in _apiTemplates)
+        template['id']: template['name']?.toString() ?? 'Ca làm việc',
+    };
+    final employees = {for (final employee in _apiEmployees) employee['id']: employee};
 
-    return List.generate(7, (i) {
-      final dayDate = monday.add(Duration(days: i));
-      final isToday = dayDate.year == _today.year && dayDate.month == _today.month && dayDate.day == _today.day;
-      final isPast = dayDate.isBefore(_today);
-      final dateStr = vnDate(dayDate);
-
-      final shiftsForDay = _apiShifts.where((s) => _matchesDate(s.workDate, dayDate)).toList();
-      final dayShifts = <GeneralShiftModel>[];
-
-      // Dựng danh sách ca theo 3 khung ca mẫu chuẩn từ Backend (Ca Sáng, Ca Chiều, Ca Tối)
-      // giống hệt như trên Web ScheduleOverview
-      if (_apiTemplates.isNotEmpty) {
-        for (int ti = 0; ti < _apiTemplates.length; ti++) {
-          final t = _apiTemplates[ti];
-          final tId = t['id']?.toString() ?? 't_$ti';
-          final tName = t['name']?.toString() ?? 'Ca làm việc';
-          final tStart = t['startTime']?.toString() ?? '';
-          final tEnd = t['endTime']?.toString() ?? '';
-
-          final staffList = <StaffInShift>[];
-          final addedEmpIds = <String>{};
-
-          for (final s in shiftsForDay) {
-            final shiftTName = s.templateId;
-            if (_matchesShiftTemplate(shiftTName, tName, tId)) {
-              final empId = s.employeeId ?? '';
-              if (empId.isNotEmpty && !addedEmpIds.contains(empId)) {
-                addedEmpIds.add(empId);
-                final emp = _apiEmployees.firstWhere(
-                  (e) => (e['id']?.toString() == empId || e['email']?.toString() == empId || e['employeeCode']?.toString() == empId),
-                  orElse: () => <String, dynamic>{'name': empId, 'role': 'Nhân viên'},
-                );
-                final hasCheckedIn = s.checkIn != null && s.checkIn!.isNotEmpty && s.checkIn != '—';
-                staffList.add(StaffInShift(
-                  id: emp['id']?.toString() ?? empId,
-                  name: emp['name']?.toString() ?? 'Nhân viên',
-                  role: emp['role']?.toString() ?? (emp['position']?.toString() ?? 'Nhân viên'),
-                  checkInStatus: hasCheckedIn ? 'checked_in' : 'not_yet',
-                  // Chưa chấm công thì không mượn giờ bắt đầu ca làm giờ chấm công.
-                  checkInTime: hasCheckedIn ? s.checkIn! : '',
-                  checkOutTime: (s.checkOut != null && s.checkOut!.isNotEmpty && s.checkOut != '—') ? s.checkOut! : '',
-                  phone: emp['phone']?.toString() ?? '—',
-                  shiftId: s.id,
-                  attendanceStatus: s.attendanceState,
-                ));
-              }
-            }
-          }
-
-          dayShifts.add(GeneralShiftModel(
-            id: tId,
-            shiftName: tName,
-            startTime: tStart,
-            endTime: tEnd,
-            status: _calcShiftStatus(dayDate, tStart, tEnd),
-            staffList: staffList,
-          ));
-        }
-      } else {
-        // Fallback nếu API templates chưa về
-        final Map<String, List<ApiShiftModel>> grouped = {};
-        for (final s in shiftsForDay) {
-          final key = '${s.scheduledStart}-${s.scheduledEnd}-${s.templateId}';
-          grouped.putIfAbsent(key, () => []).add(s);
-        }
-        for (final entry in grouped.entries) {
-          final first = entry.value.first;
-          final staffList = <StaffInShift>[];
-          for (final s in entry.value) {
-            if (s.employeeId != null && s.employeeId!.isNotEmpty) {
-              final emp = _apiEmployees.firstWhere(
-                (e) => (e['id']?.toString() == s.employeeId || e['email']?.toString() == s.employeeId || e['employeeCode']?.toString() == s.employeeId),
-                orElse: () => <String, dynamic>{'name': s.employeeId, 'role': 'Nhân viên'},
-              );
-              final hasCheckedIn = s.checkIn != null && s.checkIn!.isNotEmpty && s.checkIn != '—';
-              staffList.add(StaffInShift(
-                id: emp['id']?.toString() ?? (s.employeeId ?? ''),
-                name: emp['name']?.toString() ?? 'Nhân viên',
-                role: emp['role']?.toString() ?? (emp['position']?.toString() ?? 'Nhân viên'),
-                checkInStatus: hasCheckedIn ? 'checked_in' : 'not_yet',
-                checkInTime: hasCheckedIn ? s.checkIn! : '',
-                checkOutTime: (s.checkOut != null && s.checkOut!.isNotEmpty && s.checkOut != '—') ? s.checkOut! : '',
-                phone: emp['phone']?.toString() ?? '—',
-                shiftId: s.id,
-                attendanceStatus: s.attendanceState,
-              ));
-            }
-          }
-          dayShifts.add(GeneralShiftModel(
-            id: first.id,
-            shiftName: first.templateId,
-            startTime: first.scheduledStart,
-            endTime: first.scheduledEnd,
-            status: isPast ? 'completed' : (isToday ? 'in_progress' : 'upcoming'),
-            staffList: staffList,
-          ));
-        }
-      }
-
+    return List.generate(7, (index) {
+      final dayDate = monday.add(Duration(days: index));
+      final dayShifts = _shiftSummary
+          .where((summary) => _matchesDate(summary['workDate'] as String, dayDate))
+          .map((summary) {
+        final templateId = summary['templateId'];
+        final start = summary['scheduledStart'] as String;
+        final end = summary['scheduledEnd'] as String;
+        final staffList = _apiShifts
+            .where((shift) => !shift.isCancelled && shift.templateId == templateId &&
+                shift.employeeId?.isNotEmpty == true && _matchesDate(shift.workDate, dayDate))
+            .map((shift) {
+          final employee = employees[shift.employeeId];
+          final checkIn = shift.checkIn ?? '';
+          return StaffInShift(
+            id: shift.employeeId!,
+            name: employee?['name']?.toString() ?? 'Nhân viên',
+            role: employee?['role']?.toString() ?? employee?['position']?.toString() ?? 'Nhân viên',
+            checkInStatus: checkIn.isEmpty ? 'not_yet' : 'checked_in',
+            checkInTime: checkIn,
+            checkOutTime: shift.checkOut ?? '',
+            phone: employee?['phone']?.toString() ?? '—',
+            shiftId: shift.id,
+            attendanceStatus: shift.attendanceState,
+          );
+        }).toList();
+        return GeneralShiftModel(
+          id: templateId as String,
+          shiftName: names[templateId] ?? 'Ca làm việc',
+          startTime: start,
+          endTime: end,
+          status: _calcShiftStatus(dayDate, start, end),
+          staffList: staffList,
+          staffCount: summary['staffCount'] as int,
+        );
+      }).toList();
       return GeneralDayModel(
-        dayOfWeek: dayShortNames[i],
-        date: dateStr,
-        isToday: isToday,
+        dayOfWeek: dayNames[index],
+        date: vnDate(dayDate),
+        isToday: dayDate == _today,
         shifts: dayShifts,
       );
     });
@@ -413,9 +358,6 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
           icon: const FaIcon(FontAwesomeIcons.chevronLeft, size: 20, color: AppColors.textPrimary),
           onPressed: () => Navigator.pop(context),
         ),
-        actions: const [
-          BranchSelector(includeAll: true),
-        ],
       ),
       body: Column(
         children: [
@@ -505,7 +447,7 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
                 ),
                 const SizedBox(height: 4),
                 const Text(
-                  'Chạm vào từng ca để xem danh sách nhân viên phân công',
+                  'Số người được phân công theo ca trên toàn công ty',
                   style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
                 ),
                 const SizedBox(height: 12),
@@ -689,7 +631,7 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
                       child: Padding(
                         padding: EdgeInsets.symmetric(vertical: 16),
                         child: Text(
-                          'Trống',
+                          'Không có thông tin nhân viên trong phạm vi xem',
                           style: TextStyle(
                             fontSize: 13,
                             color: AppColors.textSecondary,
@@ -704,7 +646,7 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
                         Padding(
                           padding: const EdgeInsets.only(left: 2, top: 2, bottom: 8),
                           child: Text(
-                            'Nhân viên trong ca (${shift.staffCount} người):',
+                            'Nhân viên trong ca (${shift.staffList.length} người có thể xem):',
                             style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textSecondary),
                           ),
                         ),

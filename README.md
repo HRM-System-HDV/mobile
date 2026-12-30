@@ -132,3 +132,13 @@ Ca quá hạn ra ca được quản lý bổ sung bằng API sửa công sau khi
 
 - **Web Portal (Next.js):** [HRM-QuanLyDuAn/frontend](https://github.com/HRM-QuanLyDuAn/frontend)
 - **Backend SOA (Core Server):** [HRM-QuanLyDuAn/backend](https://github.com/HRM-QuanLyDuAn/backend)
+
+### Kiểm thử chấm công trên iPhone Simulator
+
+iOS Simulator không cung cấp SSID/BSSID. Để kiểm thử với backend local, chủ động truyền Wi-Fi kiểm thử đã cấu hình cho chi nhánh:
+
+```sh
+flutter run --debug -d <SIMULATOR_ID> --dart-define=SIMULATOR_WIFI_BSSID=aa:bb:cc:dd:ee:ff --dart-define=SIMULATOR_WIFI_SSID=Office
+```
+
+Giá trị trên chỉ là ví dụ; thay bằng cấu hình của môi trường kiểm thử. Chỉ bản debug trên iOS Simulator chấp nhận các giá trị này, không tự lấy Wi-Fi từ danh sách chi nhánh. Backend vẫn kiểm tra quyền, Wi-Fi và thời gian ca. Thiết bị thật và bản release luôn đọc Wi-Fi thực tế. Thay dart-define cần chạy lại app, hot reload không cập nhật giá trị.
