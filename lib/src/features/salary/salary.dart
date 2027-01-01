@@ -212,7 +212,9 @@ class _SalaryScreenState extends State<SalaryScreen> {
           final diff = tOut.difference(tIn).inMinutes;
           if (diff > 0) hours = diff / 60.0;
         }
-        final completed = tIn != null && tOut != null && tOut.isAfter(tIn);
+        final needsReview = a.status == 'needs_review' ||
+            (tIn != null && tOut != null && !tOut.isAfter(tIn));
+        final completed = !needsReview && tIn != null && tOut != null;
         final earned = completed ? a.earnedSalary : null;
         if (completed) {
           doneShifts++;
@@ -234,6 +236,7 @@ class _SalaryScreenState extends State<SalaryScreen> {
         }
 
         final status = switch (a.status) {
+          _ when needsReview => 'Cần đối soát',
           'late' => 'Đi trễ',
           'early_leave' => 'Về sớm',
           'late_early_leave' => 'Trễ và về sớm',
