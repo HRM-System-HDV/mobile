@@ -183,9 +183,7 @@ class OperationsScreen extends StatelessWidget {
             AppColors.successDark,
           ),
           _buildFeatureCard(
-            title: isAdmin
-                ? 'Phiếu lương toàn công ty'
-                : (canManage ? 'Bảng công & Lương chi nhánh' : 'Kỳ lương & Phiếu lương cá nhân'),
+            title: 'Kỳ lương',
             icon: FontAwesomeIcons.receipt,
             iconColor: AppColors.successDark,
             badgeText: 'Phiếu lương',

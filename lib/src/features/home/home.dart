@@ -24,11 +24,13 @@ import '../profile/employee_repository.dart';
 class HomeScreen extends StatefulWidget {
   final UserModel currentUser;
   final ShiftRepository? shiftRepository;
+  final bool isVisible;
   final Function(int tabIndex)? onNavigateToTab;
 
   const HomeScreen({
     super.key,
     required this.currentUser,
+    this.isVisible = true,
     this.shiftRepository,
     this.onNavigateToTab,
   });
@@ -103,6 +105,12 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   @override
+  void didUpdateWidget(covariant HomeScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isVisible && !oldWidget.isVisible) _fetchTodayShifts();
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final branch = BranchScope.selectedBranch(context);
@@ -147,9 +155,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _fetchTodayShifts({String? employeeId}) async {
     try {
-      final shifts = await (widget.shiftRepository ?? ShiftRepository()).getShifts(
+      final assignedShifts = await (widget.shiftRepository ?? ShiftRepository()).getShifts(
         employeeId: employeeId ?? currentUser.employeeId,
       );
+      final shifts = assignedShifts.where((shift) => !shift.isCancelled).toList();
       final templateNames = <String, String>{};
       try {
         for (final t in await (widget.shiftRepository ?? ShiftRepository()).getTemplates()) {
@@ -238,6 +247,17 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> _refreshHome() async {
+    final branchId = BranchScope.selectedBranch(context)?.id;
+    await Future.wait([
+      _fetchTodayShifts(),
+      _loadHomeTasks(),
+      _fetchWifiConfigs(branchId: branchId),
+      _fetchHardwareWifi(),
+      _refreshEmployeeProfileData(),
+    ]);
+  }
+
   /// SSID Wi-Fi chấm công lấy từ phần cứng hoặc API wifi-configs theo chi nhánh, fallback '—'.
   String _wifiSsidOrDash() {
     if (_hardwareSsid != null && _hardwareSsid!.isNotEmpty) {
@@ -282,79 +302,83 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _buildHeader(context),
-              const SizedBox(height: 20),
-              _buildCheckInOutButton(context),
-              const SizedBox(height: 24),
+        child: RefreshIndicator(
+          onRefresh: _refreshHome,
+          child: SingleChildScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _buildHeader(context),
+                const SizedBox(height: 20),
+                _buildCheckInOutButton(context),
+                const SizedBox(height: 24),
 
-                  // Lưới tác vụ nhanh 2x2 chuẩn HRM (Lịch làm việc, Đăng ký nghỉ, Kỳ lương, Bảng tin)
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _buildQuickActionCard(
-                          title: 'Lịch làm việc',
-                          subtitle: 'Xem ca & phân công',
-                          icon: Icons.calendar_month_rounded,
-                          color: AppColors.infoBlue,
-                          onTap: () {
-                            context.push('/schedule');
-                          },
-                        ),
+                // Lưới tác vụ nhanh 2x2 chuẩn HRM (Lịch làm việc, Đăng ký nghỉ, Kỳ lương, Bảng tin)
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildQuickActionCard(
+                        title: 'Lịch làm việc',
+                        subtitle: 'Xem ca & phân công',
+                        icon: Icons.calendar_month_rounded,
+                        color: AppColors.infoBlue,
+                        onTap: () {
+                          context.push('/schedule');
+                        },
                       ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: _buildQuickActionCard(
-                          title: 'Đăng ký nghỉ',
-                          subtitle: 'Nghỉ ngày/ Nghỉ ca',
-                          icon: Icons.beach_access_rounded,
-                          color: AppColors.warningAmber,
-                          onTap: () {
-                            context.push('/leave');
-                          },
-                        ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: _buildQuickActionCard(
+                        title: 'Đăng ký nghỉ',
+                        subtitle: 'Nghỉ ngày/ Nghỉ ca',
+                        icon: Icons.beach_access_rounded,
+                        color: AppColors.warningAmber,
+                        onTap: () {
+                          context.push('/leave');
+                        },
                       ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _buildQuickActionCard(
-                          title: 'Kỳ lương',
-                          subtitle: 'Tạm tính thu nhập',
-                          icon: Icons.payments_rounded,
-                          color: AppColors.successGreen,
-                          onTap: () {
-                            context.push('/salary');
-                          },
-                        ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildQuickActionCard(
+                        title: 'Kỳ lương',
+                        subtitle: 'Tạm tính thu nhập',
+                        icon: Icons.payments_rounded,
+                        color: AppColors.successGreen,
+                        onTap: () {
+                          context.push('/salary');
+                        },
                       ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: _buildQuickActionCard(
-                          title: 'Đăng ký ca làm',
-                          subtitle: 'Chọn ca tuần tới',
-                          icon: Icons.event_available_rounded,
-                          color: AppColors.info,
-                          onTap: () {
-                            context.push('/schedule/registration');
-                          },
-                        ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: _buildQuickActionCard(
+                        title: 'Đăng ký ca làm',
+                        subtitle: 'Chọn ca tuần tới',
+                        icon: Icons.event_available_rounded,
+                        color: AppColors.info,
+                        onTap: () {
+                          context.push('/schedule/registration');
+                        },
                       ),
-                    ],
-                  ),
-                  const SizedBox(height: 20),
-                  _buildTodoSection(context),
-                  const SizedBox(height: 20),
-                ],
-              ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 20),
+                _buildTodoSection(context),
+                const SizedBox(height: 20),
+              ],
             ),
           ),
+        ),
+      ),
     );
   }
 

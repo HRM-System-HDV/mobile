@@ -2,9 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import '../../core/constants/colors.dart';
 import '../../core/network/api_client.dart';
+import '../../core/models/branch.dart';
 import '../../core/state/user_scope.dart';
 import '../../core/utils/date_format.dart';
 import '../leave_request/leave_repository.dart';
+import '../profile/employee_repository.dart';
 import 'shift_repository.dart';
 import 'schedule.dart';
 
@@ -72,11 +74,41 @@ class _ShiftActionFormScreenState extends State<ShiftActionFormScreen> {
   // Dựng từ /api/shifts, API rỗng thì map rỗng (hiện trống, không dùng mẫu cứng).
   Map<String, Map<String, List<ShiftStaffMember>>> _scheduleShiftStaffData = {};
   bool _loadingRefs = true;
+  bool _submitting = false;
 
   @override
   void initState() {
     super.initState();
     _loadRefs();
+  }
+
+  String? _branchId;
+  Future<Branch>? _branchDetails;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final shiftBranchId = widget.shift.branchId.trim();
+    final branchId = shiftBranchId.isNotEmpty
+        ? shiftBranchId
+        : UserScope.currentUser(context)?.assignedBranchId?.trim();
+    if (_branchId == branchId) return;
+    _branchId = branchId;
+    _branchDetails = branchId != null &&
+            branchId.isNotEmpty &&
+            widget.shift.branch.trim().isEmpty &&
+            branchById(branchId).name == branchId
+        ? EmployeeRepository().getBranch(branchId)
+        : null;
+  }
+
+  String get _branchLabel {
+    final branch = widget.shift.branch.trim();
+    if (branch.isNotEmpty) return branch;
+    final id = _branchId;
+    if (id == null || id.isEmpty) return 'Chưa có thông tin chi nhánh';
+    final name = branchById(id).name;
+    return name == id ? 'Chưa tải được tên chi nhánh' : name;
   }
 
   /// Chuẩn hóa mọi định dạng ngày backend (DD/MM/YYYY, ISO, dd-MM-yyyy) về khóa DD/MM/YYYY.
@@ -292,8 +324,12 @@ class _ShiftActionFormScreenState extends State<ShiftActionFormScreen> {
       return;
     }
     final reason = _reasonController.text.trim();
+    final branchName = widget.shift.branch.trim().isNotEmpty
+        ? widget.shift.branch.trim()
+        : _branchId != null ? branchById(_branchId!).name : '';
     final shiftLabel = '${widget.shift.shiftName} (${widget.shift.timeRange}) '
-        'ngày ${toVnDate(widget.date)} tại ${widget.shift.branch}';
+        'ngày ${toVnDate(widget.date)}'
+        '${branchName.isEmpty || branchName == _branchId ? '' : ' tại $branchName'}';
     String successMsg = '';
     String reqType = 'leave';
     String title = '';
@@ -316,8 +352,7 @@ class _ShiftActionFormScreenState extends State<ShiftActionFormScreen> {
         title = 'Nhờ làm thay: ${widget.shift.shiftName}';
         successMsg = '✅ Đã gửi lời nhờ làm thay tới ${person.displayName}!';
         targetEmployeeId = person.id;
-        content = 'Nhờ ${person.displayName} (mã ${person.id}'
-            '${person.phone.isEmpty ? '' : ', SĐT ${person.phone}'}) làm thay ca: $shiftLabel.';
+        content = 'Nhờ ${person.name} làm thay ca: $shiftLabel.';
         break;
       case ShiftActionType.swap:
         final staff = _selectedSwapStaff!;
@@ -333,7 +368,7 @@ class _ShiftActionFormScreenState extends State<ShiftActionFormScreen> {
         targetShiftId = staff.shiftId;
         targetEmployeeId = staff.id;
         final swapDateLabel = vnDate(_swapDate!);
-        content = 'Xin đổi ca với ${staff.displayName} (mã ${staff.id}).\n'
+        content = 'Xin đổi ca với ${staff.name}.\n'
             'Ca của tôi: $shiftLabel.\n'
             'Ca muốn nhận: $_selectedTargetShift ngày $swapDateLabel.\n'
             'Lý do: $reason';
@@ -347,7 +382,9 @@ class _ShiftActionFormScreenState extends State<ShiftActionFormScreen> {
         break;
     }
 
+    if (_submitting) return;
     final messenger = ScaffoldMessenger.of(context);
+    setState(() => _submitting = true);
     try {
       await (widget.leaveRepository ?? LeaveRepository()).createRequest({
         'type': reqType,
@@ -356,7 +393,7 @@ class _ShiftActionFormScreenState extends State<ShiftActionFormScreen> {
         'employeeId': me.employeeId,
         // Gửi id chi nhánh lên API, tên chỉ dùng hiển thị.
         if (widget.shift.branchId.isNotEmpty) 'branchId': widget.shift.branchId,
-        if (reqType == 'shift_swap') 'sourceShiftId': widget.shift.id,
+        'sourceShiftId': widget.shift.id,
         if (reqType == 'leave') ...{
           'leaveStartDate': toIsoDate(widget.date),
           'leaveEndDate': toIsoDate(widget.date),
@@ -382,6 +419,8 @@ class _ShiftActionFormScreenState extends State<ShiftActionFormScreen> {
           duration: const Duration(seconds: 3),
         ),
       );
+    } finally {
+      if (mounted) setState(() => _submitting = false);
     }
   }
 
@@ -468,23 +507,17 @@ class _ShiftActionFormScreenState extends State<ShiftActionFormScreen> {
                       ],
                     ),
                     const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _buildShiftBadge(
-                            FontAwesomeIcons.store,
-                            shift.branch,
-                          ),
-                        ),
-                        if (shift.role.isNotEmpty)
-                          Expanded(
-                            child: _buildShiftBadge(
-                              FontAwesomeIcons.idCard,
-                              shift.role,
-                            ),
-                          ),
-                      ],
+                    FutureBuilder<Branch>(
+                      future: _branchDetails,
+                      builder: (context, snapshot) {
+                        final label = snapshot.connectionState == ConnectionState.waiting
+                            ? 'Đang tải chi nhánh...'
+                            : snapshot.data?.name ?? _branchLabel;
+                        return _buildShiftBadge(FontAwesomeIcons.store, label);
+                      },
                     ),
+                    if (shift.role.isNotEmpty)
+                      _buildShiftBadge(FontAwesomeIcons.idCard, shift.role),
                   ],
                 ),
               ),
@@ -495,11 +528,6 @@ class _ShiftActionFormScreenState extends State<ShiftActionFormScreen> {
               if (widget.actionType == ShiftActionType.swap) _buildSwapFields(),
               if (widget.actionType == ShiftActionType.leave) _buildLeaveFields(),
 
-              // Điều kiện & hệ quả của đơn đổi ca theo integration-service:
-              // validateSwap chỉ nhận ca chưa tới giờ/chưa chấm công, và khi
-              // duyệt/chấp nhận thì work-service đổi lịch phân ca thật.
-              if (widget.actionType != ShiftActionType.leave) _buildSwapRuleNote(),
-
               const SizedBox(height: 30),
 
               // ── 3. Nút gửi ──────────────────────────────────────────
@@ -507,7 +535,7 @@ class _ShiftActionFormScreenState extends State<ShiftActionFormScreen> {
                 width: double.infinity,
                 height: 50,
                 child: ElevatedButton.icon(
-                  onPressed: _submitForm,
+                  onPressed: _submitting ? null : _submitForm,
                   icon: const FaIcon(FontAwesomeIcons.paperPlane, size: 18),
                   label: const Text(
                     'Gửi',
@@ -525,34 +553,6 @@ class _ShiftActionFormScreenState extends State<ShiftActionFormScreen> {
             ],
           ),
         ),
-      ),
-    );
-  }
-
-  // ── Ghi chú điều kiện đổi ca ──────────────────────────────────────────
-  Widget _buildSwapRuleNote() {
-    return Container(
-      margin: const EdgeInsets.only(top: 16),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.blue.shade50,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.blue.shade200),
-      ),
-      child: const Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          FaIcon(FontAwesomeIcons.circleInfo, size: 16, color: AppColors.primary),
-          SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              'Chỉ đổi được ca chưa tới giờ và chưa chấm công. Khi Quản lý duyệt '
-              'hoặc người được nhờ chấp nhận, lịch phân ca đổi thật (đổi cả hai chiều '
-              'với Đổi ca, một chiều với Nhờ làm thay).',
-              style: TextStyle(fontSize: 12.5, height: 1.45, color: AppColors.textPrimary),
-            ),
-          ),
-        ],
       ),
     );
   }
@@ -979,8 +979,6 @@ class _ShiftActionFormScreenState extends State<ShiftActionFormScreen> {
             child: Text(
               value,
               style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AppColors.textPrimary),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
             ),
           ),
         ],

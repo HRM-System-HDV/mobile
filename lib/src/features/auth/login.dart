@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:go_router/go_router.dart';
 import '../../core/constants/colors.dart';
@@ -16,15 +17,53 @@ class LoginScreen extends StatefulWidget {
 }
 
 class _LoginScreenState extends State<LoginScreen> {
-  final TextEditingController _usernameController =
-      TextEditingController(text: 'admin@company.com');
-  final TextEditingController _passwordController =
-      TextEditingController(text: '123456');
+  static const _storage = FlutterSecureStorage();
+  static const _kRememberedEmailKey = 'remembered_login_email';
+  static const _kRememberedPasswordKey = 'remembered_login_password';
+
+  final TextEditingController _usernameController = TextEditingController();
+  final TextEditingController _passwordController = TextEditingController();
   final AuthRepository _authRepo = AuthRepository();
   bool _obscurePassword = true;
   bool _rememberMe = true;
   bool _submitting = false;
   String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadRememberedCredentials();
+  }
+
+  Future<void> _loadRememberedCredentials() async {
+    try {
+      final email = await _storage.read(key: _kRememberedEmailKey);
+      final password = await _storage.read(key: _kRememberedPasswordKey);
+      if (!mounted) return;
+      if (email != null && email.isNotEmpty) {
+        _usernameController.text = email;
+      }
+      if (password != null && password.isNotEmpty) {
+        _passwordController.text = password;
+      }
+    } catch (_) {
+      // Ignore secure storage read errors (e.g. in widget tests without platform channel).
+    }
+  }
+
+  Future<void> _saveRememberedCredentials(String email, String password) async {
+    try {
+      if (_rememberMe) {
+        await _storage.write(key: _kRememberedEmailKey, value: email);
+        await _storage.write(key: _kRememberedPasswordKey, value: password);
+      } else {
+        await _storage.delete(key: _kRememberedEmailKey);
+        await _storage.delete(key: _kRememberedPasswordKey);
+      }
+    } catch (_) {
+      // Ignore secure storage write errors.
+    }
+  }
 
   Future<void> _login() async {
     final email = _usernameController.text.trim();
@@ -45,6 +84,7 @@ class _LoginScreenState extends State<LoginScreen> {
     setState(() => _submitting = true);
     try {
       final user = await _authRepo.login(email, password, rememberMe: _rememberMe);
+      await _saveRememberedCredentials(email, password);
       if (!mounted) return;
       if (user.assignedBranchId != null && user.assignedBranchId!.isNotEmpty) {
         BranchScope.select(context, branchById(user.assignedBranchId!));

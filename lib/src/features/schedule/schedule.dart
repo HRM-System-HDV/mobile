@@ -18,7 +18,7 @@ class ScheduleScreen extends StatefulWidget {
   State<ScheduleScreen> createState() => _ScheduleScreenState();
 }
 
-class _ScheduleScreenState extends State<ScheduleScreen> {
+class _ScheduleScreenState extends State<ScheduleScreen> with WidgetsBindingObserver {
   // Offset tuần so với tuần hiện tại (0: Tuần này, -1: Tuần trước, 1: Tuần sau, -2, 2, ...)
   int _weekOffset = 0;
 
@@ -37,13 +37,26 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   String? _employeeId;
   int _loadVersion = 0;
   bool _loading = false;
+  bool _routeIsCurrent = false;
   String? _loadError;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final todayFormatted = vnDate(_today);
     _expandedDays.add(todayFormatted);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _routeIsCurrent) _loadShifts();
   }
 
   @override
@@ -51,10 +64,15 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     super.didChangeDependencies();
     final user = UserScope.currentUser(context);
     final employeeId = user?.employeeId?.trim() ?? '';
+    final isCurrent = ModalRoute.isCurrentOf(context) ?? true;
+    final becameCurrent = isCurrent && !_routeIsCurrent;
+    _routeIsCurrent = isCurrent;
     if (_employeeId != employeeId) {
       _employeeId = employeeId;
       _apiShifts = [];
       _templateNames = const {};
+      _loadShifts();
+    } else if (becameCurrent) {
       _loadShifts();
     }
   }
@@ -493,7 +511,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                           dayModel.isOff ? 'Ngày nghỉ (OFF)' : 'Có lịch làm việc',
                           style: TextStyle(
                             fontSize: 12,
-                            color: dayModel.isOff ? Colors.grey : AppColors.textSecondary,
+                            color: dayModel.isOff ? Colors.grey : AppColors.primary,
                             fontWeight: dayModel.isOff ? FontWeight.w500 : FontWeight.normal,
                           ),
                         ),

@@ -38,7 +38,8 @@ GeneralDayModel _day(GeneralShiftModel shift) =>
     GeneralDayModel(dayOfWeek: 'T2', date: '01/01/2020', shifts: [shift]);
 
 UserModel _user({required String role, String? name}) => UserModel(
-      id: role == 'staff' ? 'emp-1' : 'u-$role',
+      id: 'u-$role',
+      employeeId: role == 'staff' ? 'emp-1' : null,
       name: name ?? (role == 'staff' ? 'Nguyễn Văn A' : 'Người quản lý'),
       email: '$role@test.local',
       role: role,

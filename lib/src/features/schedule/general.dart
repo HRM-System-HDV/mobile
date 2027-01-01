@@ -3,6 +3,7 @@ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:go_router/go_router.dart';
 import '../../core/constants/colors.dart';
 import '../../core/network/api_client.dart';
+import '../../core/state/branch_scope.dart';
 import '../../core/state/user_scope.dart';
 import '../../core/widgets/week_strip.dart';
 import '../../core/utils/date_format.dart';
@@ -137,7 +138,9 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final user = UserScope.currentUser(context);
-    final branchId = user?.isManager == true ? user?.assignedBranchId : null;
+    final branchId = user?.isAdmin == true
+        ? BranchScope.selectedBranch(context)?.id
+        : user?.assignedBranchId;
     if (_loadVersion == 0 || _loadedBranchId != branchId || _loadedUserId != user?.id) {
       _loadedUserId = user?.id;
       _shiftSummary = [];
@@ -164,7 +167,7 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
         _shiftRepo.getTemplates().catchError(
           (Object _) => <Map<String, dynamic>>[],
         ),
-        _shiftRepo.getShiftSummary(),
+        _shiftRepo.getShiftSummary(branchId: branchId),
       ]);
       // Cấu hình chấm công là dữ liệu phụ: lỗi đọc cấu hình không được làm hỏng
       // cả màn lịch, nhưng vẫn phải báo ra chứ không lặng lẽ dùng mặc định.
@@ -270,37 +273,49 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
       final dayShifts = _shiftSummary
           .where((summary) => _matchesDate(summary['workDate'] as String, dayDate))
           .map((summary) {
-        final templateId = summary['templateId'];
-        final start = summary['scheduledStart'] as String;
-        final end = summary['scheduledEnd'] as String;
-        final staffList = _apiShifts
-            .where((shift) => !shift.isCancelled && shift.templateId == templateId &&
-                shift.employeeId?.isNotEmpty == true && _matchesDate(shift.workDate, dayDate))
-            .map((shift) {
-          final employee = employees[shift.employeeId];
-          final checkIn = shift.checkIn ?? '';
-          return StaffInShift(
-            id: shift.employeeId!,
-            name: employee?['name']?.toString() ?? 'Nhân viên',
-            role: employee?['role']?.toString() ?? employee?['position']?.toString() ?? 'Nhân viên',
-            checkInStatus: checkIn.isEmpty ? 'not_yet' : 'checked_in',
-            checkInTime: checkIn,
-            checkOutTime: shift.checkOut ?? '',
-            phone: employee?['phone']?.toString() ?? '—',
-            shiftId: shift.id,
-            attendanceStatus: shift.attendanceState,
+          final templateId = summary['templateId'];
+          final start = summary['scheduledStart'] as String;
+          final end = summary['scheduledEnd'] as String;
+          final detailedShifts = {
+            for (final shift in _apiShifts)
+              if (!shift.isCancelled &&
+                  shift.templateId == templateId &&
+                  shift.employeeId?.isNotEmpty == true &&
+                  _matchesDate(shift.workDate, dayDate))
+                shift.employeeId!: shift,
+          };
+          final roster = (summary['staff'] as List?)?.cast<Map<String, dynamic>>() ??
+              [
+                for (final employeeId in detailedShifts.keys)
+                  {'id': employeeId, 'name': employees[employeeId]?['name']},
+              ];
+          final staffList = roster.map((member) {
+            final employeeId = member['id'] as String;
+            final employee = employees[employeeId];
+            final shift = detailedShifts[employeeId];
+            final checkIn = shift?.checkIn ?? '';
+            return StaffInShift(
+              id: employeeId,
+              name: member['name']?.toString() ?? 'Nhân viên',
+              role: employee?['role']?.toString() ?? employee?['position']?.toString() ?? 'Nhân viên',
+              checkInStatus: checkIn.isEmpty ? 'not_yet' : 'checked_in',
+              checkInTime: checkIn,
+              checkOutTime: shift?.checkOut ?? '',
+              phone: employee?['phone']?.toString() ?? '',
+              shiftId: shift?.id ?? '',
+              attendanceStatus: shift?.attendanceState ?? '',
+            );
+          }).toList();
+          return GeneralShiftModel(
+            id: templateId as String,
+            shiftName: names[templateId] ?? 'Ca làm việc',
+            startTime: start,
+            endTime: end,
+            status: _calcShiftStatus(dayDate, start, end),
+            staffList: staffList,
+            staffCount: staffList.length,
           );
         }).toList();
-        return GeneralShiftModel(
-          id: templateId as String,
-          shiftName: names[templateId] ?? 'Ca làm việc',
-          startTime: start,
-          endTime: end,
-          status: _calcShiftStatus(dayDate, start, end),
-          staffList: staffList,
-          staffCount: summary['staffCount'] as int,
-        );
-      }).toList();
       return GeneralDayModel(
         dayOfWeek: dayNames[index],
         date: vnDate(dayDate),
@@ -446,9 +461,11 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
                   ],
                 ),
                 const SizedBox(height: 4),
-                const Text(
-                  'Số người được phân công theo ca trên toàn công ty',
-                  style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                Text(
+                  UserScope.currentUser(context)?.isAdmin == true && _loadedBranchId == null
+                      ? 'Số người được phân công theo ca trên toàn công ty'
+                      : 'Số người được phân công theo ca tại chi nhánh',
+                  style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
                 ),
                 const SizedBox(height: 12),
 
@@ -646,12 +663,11 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
                         Padding(
                           padding: const EdgeInsets.only(left: 2, top: 2, bottom: 8),
                           child: Text(
-                            'Nhân viên trong ca (${shift.staffList.length} người có thể xem):',
+                            'Nhân viên trong ca (${shift.staffCount} người)',
                             style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textSecondary),
                           ),
                         ),
-                        ...shift.staffList.asMap().entries.map((entry) {
-                          final staff = entry.value;
+                        ...shift.staffList.map((staff) {
                           return _buildStaffItemTile(staff, shift, day);
                         }),
                       ],
@@ -720,9 +736,8 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
     // - Nhân viên: chỉ được xem chi tiết ca của chính mình, KHÔNG được xem ca của người khác.
     final currentUser = UserScope.currentUser(context);
     final bool canManage = UserScope.canManage(context);
-    final bool isOwnShift = currentUser != null &&
-        currentUser.name.trim().toLowerCase() == staff.name.trim().toLowerCase();
-    final bool canViewDetail = canManage || isOwnShift;
+    final bool isOwnShift = currentUser?.employeeId == staff.id;
+    final bool canViewDetail = staff.shiftId.isNotEmpty && (canManage || isOwnShift);
 
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
@@ -732,8 +747,6 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
         side: BorderSide(color: Colors.grey.shade200),
       ),
       child: InkWell(
-        // Không có quyền xem chi tiết thì thẻ không bấm được (icon khoá ở cuối
-        // dòng đã báo hiệu), thay vì bấm xong mới báo "không có quyền".
         onTap: canViewDetail ? () => _showStaffShiftDetail(staff, shift, day) : null,
         borderRadius: BorderRadius.circular(12),
         child: Padding(
@@ -793,47 +806,49 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 6,
-                            height: 6,
-                            decoration: BoxDecoration(shape: BoxShape.circle, color: checkInColor),
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            checkInLabel,
-                            style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: checkInColor),
+                  if (canViewDetail)
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 6,
+                              height: 6,
+                              decoration: BoxDecoration(shape: BoxShape.circle, color: checkInColor),
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              checkInLabel,
+                              style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: checkInColor),
+                            ),
+                          ],
+                        ),
+                        if (staff.phone.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          InkWell(
+                            onTap: () => _callStaff(staff),
+                            borderRadius: BorderRadius.circular(4),
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  FaIcon(FontAwesomeIcons.phone, size: 12, color: AppColors.primary),
+                                  SizedBox(width: 3),
+                                  Text('Gọi', style: TextStyle(fontSize: 10.5, color: AppColors.primary, fontWeight: FontWeight.bold)),
+                                ],
+                              ),
+                            ),
                           ),
                         ],
-                      ),
-                      const SizedBox(height: 4),
-                      InkWell(
-                        onTap: () => _callStaff(staff),
-                        borderRadius: BorderRadius.circular(4),
-                        child: const Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 2, vertical: 1),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              FaIcon(FontAwesomeIcons.phone, size: 12, color: AppColors.primary),
-                              SizedBox(width: 3),
-                              Text('Gọi', style: TextStyle(fontSize: 10.5, color: AppColors.primary, fontWeight: FontWeight.bold)),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(width: 6),
-                  if (canViewDetail)
-                    const FaIcon(FontAwesomeIcons.chevronRight, size: 18, color: AppColors.textSecondary)
-                  else
-                    FaIcon(FontAwesomeIcons.lock, size: 15, color: Colors.grey.shade400),
+                      ],
+                    ),
+                  if (canViewDetail) ...[
+                    const SizedBox(width: 6),
+                    const FaIcon(FontAwesomeIcons.chevronRight, size: 18, color: AppColors.textSecondary),
+                  ],
                 ],
               ),
             ],
@@ -846,10 +861,8 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
   Future<void> _showStaffShiftDetail(StaffInShift staff, GeneralShiftModel shift, GeneralDayModel day) async {
     final currentUser = UserScope.currentUser(context);
     final bool canManage = UserScope.canManage(context);
-    final bool isOwnShift = currentUser != null &&
-        currentUser.name.trim().toLowerCase() == staff.name.trim().toLowerCase();
-
-    if (!canManage && !isOwnShift) return;
+    final bool isOwnShift = currentUser?.employeeId == staff.id;
+    if (staff.shiftId.isEmpty || (!canManage && !isOwnShift)) return;
 
     final changed = await context.push<bool>('/schedule/staff-detail', extra: {
       'staff': staff,

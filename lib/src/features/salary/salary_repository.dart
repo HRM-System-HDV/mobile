@@ -28,6 +28,16 @@ class SalaryRepository {
         .toList();
   }
 
+  Future<void> confirmPayslip(String id) async {
+    await api.postJson('/api/payroll/payslips/${Uri.encodeComponent(id)}/confirm', {});
+  }
+
+  Future<void> complainPayslip(String id, String message) async {
+    await api.postJson('/api/payroll/payslips/${Uri.encodeComponent(id)}/complaints', {
+      'message': message,
+    });
+  }
+
   Future<List<PayoutModel>> getPayouts() async {
     final data = await api.getJson('/api/payroll/payouts');
     final List list = data is List ? data : [];

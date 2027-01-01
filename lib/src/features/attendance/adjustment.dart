@@ -404,9 +404,15 @@ class _AttendanceAdjustmentScreenState extends State<AttendanceAdjustmentScreen>
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(item.shiftName, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                Expanded(
+                  child: Text(
+                    item.shiftName,
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                  ),
+                ),
+                const SizedBox(width: 8),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                   decoration: BoxDecoration(
