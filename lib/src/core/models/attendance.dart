@@ -4,7 +4,7 @@
 /// `checkIn`/`checkOut` là mốc thời gian ISO có múi giờ, KHÔNG phải 'HH:mm'.
 /// `penaltyAmount`/`earnedSalary` là Decimal nên backend trả về DẠNG CHUỖI;
 /// `workedSeconds` là số giây đã làm.
-/// `status`: present | late | early_leave | late_early_leave | missed.
+/// `status`: present | late | early_leave | late_early_leave | missed | needs_review.
 class AttendanceModel {
   final String id;
   final String employeeId;

@@ -121,7 +121,7 @@ class AuthRepository {
       'email': email.trim(),
     });
     return (res as Map?)?['message']?.toString() ??
-        'Vui lòng liên hệ quản trị viên hoặc quản lý để được cấp lại mật khẩu.';
+        'Nếu email đã đăng ký, hãy kiểm tra hộp thư để đặt lại mật khẩu.';
   }
 
   /// Lấy danh sách thiết bị đang đăng nhập
