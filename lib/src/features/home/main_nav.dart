@@ -48,6 +48,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       HomeScreen(
         currentUser: widget.currentUser,
         onNavigateToTab: _setTabIndex,
+        isVisible: _currentIndex == 0,
       ),
       OperationsScreen(
         currentUser: widget.currentUser,

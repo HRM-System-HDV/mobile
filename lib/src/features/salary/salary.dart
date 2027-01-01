@@ -5,6 +5,7 @@ import '../../core/models/payslip.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/user_scope.dart';
 import '../../core/utils/date_format.dart';
+import '../../core/widgets/action_option_tile.dart';
 import '../attendance/attendance_repository.dart';
 import '../schedule/shift_repository.dart';
 import 'salary_repository.dart';
@@ -28,7 +29,9 @@ class WorkLogItem {
 }
 
 class SalaryScreen extends StatefulWidget {
-  const SalaryScreen({super.key});
+  const SalaryScreen({super.key, this.api});
+
+  final ApiClient? api;
 
   @override
   State<SalaryScreen> createState() => _SalaryScreenState();
@@ -42,11 +45,14 @@ class _SalaryScreenState extends State<SalaryScreen> {
   double _assignedHours = 0.0;
   int _workedShiftCount = 0;
   double _workedHours = 0.0;
+  double? _earnedSalary;
+  double? _attendancePenalty;
 
-  final SalaryRepository _salaryRepository = SalaryRepository();
+  late final SalaryRepository _salaryRepository = SalaryRepository(api: widget.api);
   List<PayslipModel> _apiPayslips = const [];
   String? _lastEmployeeId;
   int _loadVersion = 0;
+  bool _submittingPayslipAction = false;
 
   @override
   void initState() {
@@ -101,7 +107,16 @@ class _SalaryScreenState extends State<SalaryScreen> {
     // Mọi tuyến nghiệp vụ (payslip/shift/attendance) lọc theo UUID nhân sự,
     // không dùng id tài khoản từ identity-service.
     final version = ++_loadVersion;
-    setState(() => _apiPayslips = []);
+    setState(() {
+      _apiPayslips = [];
+      _earnedSalary = null;
+      _attendancePenalty = null;
+      _workLogs.clear();
+      _workedShiftCount = 0;
+      _workedHours = 0;
+      _assignedShiftCount = 0;
+      _assignedHours = 0;
+    });
     final employeeId = UserScope.currentUser(context)?.employeeId;
     final q = _monthQuery(_selectedMonth);
     Object? firstError;
@@ -122,11 +137,12 @@ class _SalaryScreenState extends State<SalaryScreen> {
 
     // Tải danh sách ca làm việc để tính số ca/giờ được phân công
     try {
-      final allShifts = await ShiftRepository().getShifts(employeeId: employeeId);
+      final allShifts = await ShiftRepository(api: widget.api).getShifts(employeeId: employeeId);
       int shiftCount = 0;
       double hoursCount = 0.0;
       bool hoursUnknown = false;
       for (final s in allShifts) {
+        if (s.isCancelled) continue;
         // Lọc theo tháng đang chọn (YYYY-MM) theo ngày làm việc của ca
         final shiftDate = parseVnDate(s.workDate);
         if (q.isNotEmpty && shiftDate != null) {
@@ -167,11 +183,17 @@ class _SalaryScreenState extends State<SalaryScreen> {
     }
 
     try {
-      final atts = await AttendanceRepository().getAttendance(employeeId: employeeId);
+      final atts = await AttendanceRepository(api: widget.api).getAttendance(
+        employeeId: employeeId,
+        month: q.isNotEmpty ? q : null,
+      );
       final logs = <WorkLogItem>[];
       int doneShifts = 0;
       double doneHours = 0.0;
       bool hoursUnknown = false;
+      bool payUnknown = false;
+      double earnedSalary = 0;
+      double penalty = 0;
       for (final a in atts) {
         // Lọc theo tháng đang chọn (YYYY-MM) theo ngày làm việc của bản ghi
         final attDate = parseVnDate(a.workDate);
@@ -190,11 +212,25 @@ class _SalaryScreenState extends State<SalaryScreen> {
           final diff = tOut.difference(tIn).inMinutes;
           if (diff > 0) hours = diff / 60.0;
         }
-        doneShifts++;
-        if (hours != null) {
-          doneHours += hours;
-        } else {
-          hoursUnknown = true;
+        final completed = tIn != null && tOut != null && tOut.isAfter(tIn);
+        final earned = completed ? a.earnedSalary : null;
+        if (completed) {
+          doneShifts++;
+          final seconds = a.workedSeconds;
+          final paidHours = seconds != null && seconds.isFinite && seconds > 0
+              ? seconds / 3600
+              : hours;
+          if (paidHours != null) {
+            doneHours += paidHours;
+          } else {
+            hoursUnknown = true;
+          }
+          if (earned != null && earned.isFinite && a.penaltyAmount.isFinite) {
+            earnedSalary += earned;
+            penalty += a.penaltyAmount;
+          } else {
+            payUnknown = true;
+          }
         }
 
         final status = switch (a.status) {
@@ -209,8 +245,7 @@ class _SalaryScreenState extends State<SalaryScreen> {
           checkIn: checkIn,
           checkOut: checkOut,
           hours: hours != null ? double.parse(hours.toStringAsFixed(1)) : null,
-          // API chấm công không trả tiền công từng ca nên không tự tính.
-          basePay: null,
+          basePay: earned != null && earned.isFinite ? earned.round() : null,
           status: status,
         ));
       }
@@ -220,6 +255,8 @@ class _SalaryScreenState extends State<SalaryScreen> {
           _workLogs.addAll(logs);
           _workedShiftCount = doneShifts;
           _workedHours = hoursUnknown ? 0.0 : doneHours;
+          _earnedSalary = doneShifts > 0 && !payUnknown ? earnedSalary : null;
+          _attendancePenalty = doneShifts > 0 && !payUnknown ? penalty : null;
         });
       }
     } catch (e) {
@@ -236,6 +273,63 @@ class _SalaryScreenState extends State<SalaryScreen> {
     if (firstError != null && version == _loadVersion) {
       _showError('Không tải đủ dữ liệu lương: '
           '${firstError is ApiException ? firstError.message : firstError}');
+    }
+  }
+
+  Future<void> _handlePayslipAction(PayslipModel payslip, {required bool complain}) async {
+    if (_submittingPayslipAction) return;
+    setState(() => _submittingPayslipAction = true);
+    try {
+      if (complain) {
+        var message = '';
+        final accepted = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('Khiếu nại phiếu lương'),
+            content: TextField(
+              autofocus: true,
+              maxLines: 4,
+              maxLength: 2000,
+              onChanged: (value) => message = value,
+              decoration: const InputDecoration(hintText: 'Nội dung gửi quản trị viên'),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Hủy')),
+              TextButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Gửi')),
+            ],
+          ),
+        );
+        if (!mounted || accepted != true) return;
+        if (message.trim().isEmpty) {
+          _showError('Vui lòng nhập nội dung khiếu nại.');
+          return;
+        }
+        await _salaryRepository.complainPayslip(payslip.id, message.trim());
+      } else {
+        final accepted = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('Chốt phiếu lương'),
+            content: Text('Bạn xác nhận phiếu lương kỳ ${payslip.month}?'),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Hủy')),
+              TextButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Xác nhận')),
+            ],
+          ),
+        );
+        if (!mounted || accepted != true) return;
+        await _salaryRepository.confirmPayslip(payslip.id);
+        if (mounted) await _loadPayslips();
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(complain ? 'Đã gửi khiếu nại đến quản trị viên.' : 'Đã chốt phiếu lương.'),
+        ));
+      }
+    } catch (error) {
+      _showError(error is ApiException ? error.message : 'Không thực hiện được thao tác. Vui lòng thử lại.');
+    } finally {
+      if (mounted) setState(() => _submittingPayslipAction = false);
     }
   }
 
@@ -265,9 +359,22 @@ class _SalaryScreenState extends State<SalaryScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final payslip = _currentPayslip;
+    final statusLabel = switch (payslip?.status) {
+      'pending_confirmation' => 'Chưa chốt',
+      'confirmed' => 'Đã chốt',
+      'paid' => 'Đã thanh toán',
+      _ => '—',
+    };
+    final basePay = payslip?.baseSalary ?? _earnedSalary;
+    final penalty = payslip?.totalPenalty ?? _attendancePenalty;
+    final netSalary = payslip?.netSalary ??
+        (_earnedSalary == null || _attendancePenalty == null
+            ? null
+            : _earnedSalary!.round() - _attendancePenalty!.round());
     // Màn này chỉ hiển thị phiếu lương của chính mình (fetch theo employeeId
     // của phiên) nên tiêu đề không được hứa "chi nhánh" cho quản lý.
-    const String pageTitle = 'Kỳ lương & Phiếu lương cá nhân';
+    const String pageTitle = 'Kỳ lương';
 
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -357,7 +464,7 @@ class _SalaryScreenState extends State<SalaryScreen> {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    _currentPayslip != null ? _formatCurrency(_currentPayslip!.netSalary.toInt()) : '—',
+                    netSalary == null ? '—' : _formatCurrency(netSalary.round()),
                     style: const TextStyle(
                       color: Colors.white,
                       fontSize: 28,
@@ -370,8 +477,8 @@ class _SalaryScreenState extends State<SalaryScreen> {
                     children: [
                       Text(
                         _currentPayslip != null
-                            ? 'Trạng thái: ${_currentPayslip!.status}'
-                            : '—',
+                            ? 'Trạng thái: $statusLabel'
+                            : netSalary != null ? 'Tạm tính theo chấm công' : '—',
                         style: const TextStyle(color: Colors.white, fontSize: 12),
                       ),
                       Text('Kỳ: ${_monthQuery(_selectedMonth)}', style: const TextStyle(color: Colors.white70, fontSize: 12)),
@@ -394,7 +501,7 @@ class _SalaryScreenState extends State<SalaryScreen> {
               ),
               child: Column(
                 children: [
-                  _buildSalaryRow('Lương cơ bản', _currentPayslip != null ? _formatCurrency(_currentPayslip!.baseSalary.toInt()) : '—'),
+                  _buildSalaryRow('Lương cơ bản', basePay == null ? '—' : _formatCurrency(basePay.round())),
                   const Divider(height: 16),
                   _buildSalaryRow('Thưởng', _currentPayslip != null ? _formatCurrency(_currentPayslip!.bonus.toInt()) : '—', isPositive: true),
                   const Divider(height: 16),
@@ -406,7 +513,7 @@ class _SalaryScreenState extends State<SalaryScreen> {
                   const Divider(height: 16),
                   _buildSalaryRow('Số ca làm việc tính lương', _workedShiftCount > 0 ? '$_workedShiftCount ca' : '—'),
                   const Divider(height: 16),
-                  _buildSalaryRow('Khấu trừ', _currentPayslip != null ? _formatCurrency(_currentPayslip!.totalPenalty.toInt()) : '—', isNegative: true),
+                  _buildSalaryRow('Khấu trừ', penalty == null ? '—' : _formatCurrency(penalty.round()), isNegative: true),
                 ],
               ),
             ),
@@ -506,6 +613,32 @@ class _SalaryScreenState extends State<SalaryScreen> {
                 },
               ),
             ),
+            if (payslip != null && UserScope.currentUser(context)?.employeeId == payslip.employeeId) ...[
+              const SizedBox(height: 16),
+              _buildSectionHeader('Tùy chọn'),
+              const SizedBox(height: 10),
+              if (payslip.status == 'pending_confirmation') ...[
+                ActionOptionTile(
+                  title: 'Chốt phiếu lương',
+                  icon: FontAwesomeIcons.lock,
+                  color: AppColors.primary,
+                  bgColor: AppColors.primary.withValues(alpha: 0.08),
+                  onTap: _submittingPayslipAction
+                      ? null
+                      : () => _handlePayslipAction(payslip, complain: false),
+                ),
+                const SizedBox(height: 8),
+              ],
+              ActionOptionTile(
+                title: 'Khiếu nại phiếu lương',
+                icon: FontAwesomeIcons.triangleExclamation,
+                color: AppColors.error,
+                bgColor: AppColors.error.withValues(alpha: 0.08),
+                onTap: _submittingPayslipAction
+                    ? null
+                    : () => _handlePayslipAction(payslip, complain: true),
+              ),
+            ],
             const SizedBox(height: 24),
           ],
         ),

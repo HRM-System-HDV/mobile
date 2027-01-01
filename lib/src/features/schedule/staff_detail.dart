@@ -135,8 +135,7 @@ class StaffGeneralShiftDetailScreen extends StatelessWidget {
     // - Nhân viên: chỉ được xem chi tiết ca của chính mình, KHÔNG được xem ca của người khác.
     final currentUser = UserScope.currentUser(context);
     final bool canManage = UserScope.canManage(context);
-    final bool isOwnShift = currentUser != null &&
-        currentUser.name.trim().toLowerCase() == staff.name.trim().toLowerCase();
+    final bool isOwnShift = currentUser?.employeeId == staff.id;
 
     // Khóa màn hình nếu là nhân viên và không phải ca của chính mình
     if (!canManage && !isOwnShift) {

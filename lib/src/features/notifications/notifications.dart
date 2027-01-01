@@ -6,7 +6,6 @@ import 'package:go_router/go_router.dart';
 import '../../core/constants/colors.dart';
 import '../../core/network/api_client.dart';
 import '../../core/services/notification_service.dart';
-import '../../core/state/branch_scope.dart';
 import '../../core/state/user_scope.dart';
 import '../../core/utils/date_format.dart';
 import 'notification_repository.dart';
@@ -107,6 +106,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
   Timer? _pollTimer;
   final Set<String> _knownIds = {};
   bool _firstLoadDone = false;
+  int _loadVersion = 0;
 
   @override
   void initState() {
@@ -148,9 +148,10 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
   }
 
   Future<void> _fetchNotifications() async {
+    final version = ++_loadVersion;
     try {
       final list = await _repo.getNotifications();
-      if (mounted) {
+      if (mounted && version == _loadVersion) {
         final remoteItems = list.map((m) {
           final metaMap = m.metadata ?? const <String, dynamic>{};
 
@@ -166,7 +167,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
           if (requestType != null) {
             final v = requestType.toLowerCase();
             if (v.contains('swap')) {
-              requestType = 'swap';
+              requestType = m.title.toLowerCase().startsWith('nhờ làm thay') ? 'cover' : 'swap';
             } else if (v.contains('cover')) {
               requestType = 'cover';
             } else {
@@ -196,7 +197,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
           return NotificationItem(
             id: m.id,
             title: m.title,
-            content: m.body,
+            content: isReq ? cleanShiftRequestText(m.body) : m.body,
             time: (m.createdAt == null || m.createdAt!.trim().isEmpty)
                 ? 'Vừa xong'
                 : toVnDateTime(m.createdAt),
@@ -239,7 +240,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       }
     } catch (e) {
       // Không hiện "đã dọn sạch" khi thực chất là gọi API thất bại.
-      if (mounted) setState(() => _loadError = e is ApiException ? e.message : 'Không tải được thông báo');
+      if (mounted && version == _loadVersion) setState(() => _loadError = e is ApiException ? e.message : 'Không tải được thông báo');
     }
   }
 
@@ -399,6 +400,16 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     }
     if (!mounted) return;
 
+    void updateRequestStatus(ShiftRequestStatus status) {
+      if (!mounted) return;
+      _loadVersion++;
+      setState(() {
+        for (final notification in _notifications) {
+          if (notification.requestId == requestId) notification.requestStatus = status;
+        }
+      });
+    }
+
     final result = await context.push<ShiftRequestStatus>(
       '/notifications/detail',
       extra: {
@@ -413,7 +424,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
         'shiftTime': item.shiftTime ?? '—',
         'shiftHours': item.shiftHours ?? '',
         'shiftDate': item.shiftDate ?? '—',
-        'branch': item.branch ?? BranchScope.label(context),
+        'branch': item.branch ?? '',
         'shiftRole': item.shiftRole ?? '',
         'swapShiftName': item.swapShiftName,
         'swapShiftTime': item.swapShiftTime,
@@ -423,19 +434,13 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
         'swapShiftRole': item.swapShiftRole,
         'reason': item.reason ?? item.content,
         'initialStatus': item.requestStatus,
-        'onStatusChanged': (ShiftRequestStatus newStatus) {
-          setState(() {
-            item.requestStatus = newStatus;
-          });
-        },
+        'onStatusChanged': updateRequestStatus,
       },
     );
 
-    if (result != null) {
-      setState(() {
-        item.requestStatus = result;
-      });
-    }
+    if (!mounted) return;
+    if (result != null) updateRequestStatus(result);
+    await _fetchNotifications();
   }
 
   Future<void> _showNotificationDetail(NotificationItem item) async {
@@ -581,6 +586,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
           : RefreshIndicator(
               onRefresh: _fetchNotifications,
               child: ListView.separated(
+                physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                 itemCount: _notifications.length,
                 separatorBuilder: (_, __) => const SizedBox(height: 8),

@@ -9,6 +9,10 @@ class LeaveRequestModel {
   final String? targetEmployeeId;
   final String? sourceShiftId;
   final String? targetShiftId;
+  final RequestShiftSummary? sourceShift;
+  final RequestShiftSummary? targetShift;
+  final String? senderName;
+  final String? recipientName;
   final String? requestedCheckIn;
   final String? requestedCheckOut;
   final String title;
@@ -18,7 +22,7 @@ class LeaveRequestModel {
   final String? leaveEndDate;
   final String status;
 
-  /// Bản chụp chế độ duyệt lúc tạo đơn (chỉ có với shift_swap):
+  /// Chế độ duyệt hiện tại của đơn đang chờ (chỉ có với shift_swap):
   /// `mutual_acceptance` = người được nhờ phản hồi qua accept/decline,
   /// `manager_approval` = quản lý duyệt qua approve/reject. QUYẾT ĐỊNH NÚT BẤM
   /// THEO GIÁ TRỊ NÀY, không suy từ cấu hình chấm công toàn cục.
@@ -36,6 +40,10 @@ class LeaveRequestModel {
     this.targetEmployeeId,
     this.sourceShiftId,
     this.targetShiftId,
+    this.sourceShift,
+    this.targetShift,
+    this.senderName,
+    this.recipientName,
     this.requestedCheckIn,
     this.requestedCheckOut,
     required this.title,
@@ -60,6 +68,10 @@ class LeaveRequestModel {
         targetEmployeeId: j['targetEmployeeId']?.toString(),
         sourceShiftId: j['sourceShiftId']?.toString(),
         targetShiftId: j['targetShiftId']?.toString(),
+        sourceShift: RequestShiftSummary.fromJson(j['sourceShift']),
+        targetShift: RequestShiftSummary.fromJson(j['targetShift']),
+        senderName: j['senderName']?.toString(),
+        recipientName: j['recipientName']?.toString(),
         requestedCheckIn: j['requestedCheckIn']?.toString(),
         requestedCheckOut: j['requestedCheckOut']?.toString(),
         title: j['title']?.toString() ?? '',
@@ -74,4 +86,25 @@ class LeaveRequestModel {
         createdAt: j['createdAt']?.toString(),
         updatedAt: j['updatedAt']?.toString(),
       );
+}
+
+class RequestShiftSummary {
+  final String? name;
+  final String? date;
+  final String? time;
+  final String? branch;
+
+  const RequestShiftSummary({this.name, this.date, this.time, this.branch});
+
+  static RequestShiftSummary? fromJson(Object? json) {
+    if (json is! Map<String, dynamic>) return null;
+    final start = json['start']?.toString() ?? '';
+    final end = json['end']?.toString() ?? '';
+    return RequestShiftSummary(
+      name: json['name']?.toString(),
+      date: json['date']?.toString(),
+      time: start.isNotEmpty && end.isNotEmpty ? '$start - $end' : null,
+      branch: json['branchId']?.toString(),
+    );
+  }
 }

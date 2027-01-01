@@ -21,7 +21,7 @@ class ApprovalRepository {
         .toList();
   }
 
-  /// Đọc một đơn theo id để lấy `shiftSwapMode` của chính đơn đó. BE mở
+  /// Đọc một đơn theo id để lấy chế độ duyệt có hiệu lực. BE mở
   /// GET /api/requests/:id cho người gửi và người nhận (requestRead).
   Future<LeaveRequestModel> get(String id) async {
     final data = await api.getJson('/api/requests/$id');

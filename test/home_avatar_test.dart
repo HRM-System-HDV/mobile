@@ -9,6 +9,7 @@ import 'package:mobile/src/core/state/user_scope.dart';
 import 'package:mobile/src/core/utils/image_helper.dart';
 import 'package:mobile/src/features/home/home.dart';
 import 'package:mobile/src/features/profile/employee_repository.dart';
+import 'package:mobile/src/features/schedule/shift_repository.dart';
 
 import 'repositories/mock_api_client.dart';
 
@@ -53,6 +54,27 @@ void main() {
     final provider = parseImageProvider(profile?['avatar']?.toString());
     expect(provider, isA<MemoryImage>());
     expect((provider as MemoryImage).bytes, base64Decode(_pngBase64));
+  });
+
+  testWidgets('Vuốt xuống trên Trang chủ tải lại ca làm việc', (tester) async {
+    final api = MockApiClient()..getJsonResponse = [];
+    await tester.pumpWidget(MaterialApp(
+      home: HomeScreen(
+        currentUser: _user(),
+        shiftRepository: ShiftRepository(api: api),
+      ),
+    ));
+    await tester.pump();
+    api.requests.clear();
+
+    await tester.drag(
+      find.byType(SingleChildScrollView).first,
+      const Offset(0, 400),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(api.requests.any((request) => request.path == '/api/shifts'), isTrue);
   });
 
   testWidgets('Hồ sơ chưa có ảnh thì header hiện icon vai trò', (tester) async {

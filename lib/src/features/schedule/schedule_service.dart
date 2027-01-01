@@ -306,7 +306,7 @@ class ScheduleService {
       final dateStr = vnDate(dayDate);
 
       final matchingShifts = apiShifts.where((s) {
-      if (!_matchesDate(s.workDate, dayDate)) return false;
+      if (s.isCancelled || !_matchesDate(s.workDate, dayDate)) return false;
       if (user != null && s.employeeId != null && s.employeeId!.isNotEmpty) {
         if (s.employeeId != user.employeeId) return false;
       }

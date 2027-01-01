@@ -65,7 +65,7 @@ void main() {
     // 'Giao việc' là badge của thẻ quản trị; staff vẫn thấy thẻ 'Việc của tôi'.
     expect(find.text('Giao việc'), findsNothing);
     expect(find.text('Cấu hình Wi-Fi'), findsNothing);
-    expect(find.text('Kỳ lương & Phiếu lương cá nhân'), findsOneWidget);
+    expect(find.text('Kỳ lương'), findsOneWidget);
     expect(find.text('Bảng tin & Thông báo'), findsOneWidget);
   });
 }

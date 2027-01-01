@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:go_router/go_router.dart';
 import '../../core/constants/colors.dart';
@@ -16,15 +17,53 @@ class LoginScreen extends StatefulWidget {
 }
 
 class _LoginScreenState extends State<LoginScreen> {
-  final TextEditingController _usernameController =
-      TextEditingController(text: 'admin@company.com');
-  final TextEditingController _passwordController =
-      TextEditingController(text: '123456');
+  static const _storage = FlutterSecureStorage();
+  static const _kRememberedEmailKey = 'remembered_login_email';
+  static const _kRememberedPasswordKey = 'remembered_login_password';
+
+  final TextEditingController _usernameController = TextEditingController();
+  final TextEditingController _passwordController = TextEditingController();
   final AuthRepository _authRepo = AuthRepository();
   bool _obscurePassword = true;
   bool _rememberMe = true;
   bool _submitting = false;
   String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadRememberedCredentials();
+  }
+
+  Future<void> _loadRememberedCredentials() async {
+    try {
+      final email = await _storage.read(key: _kRememberedEmailKey);
+      final password = await _storage.read(key: _kRememberedPasswordKey);
+      if (!mounted) return;
+      if (email != null && email.isNotEmpty) {
+        _usernameController.text = email;
+      }
+      if (password != null && password.isNotEmpty) {
+        _passwordController.text = password;
+      }
+    } catch (_) {
+      // Ignore secure storage read errors (e.g. in widget tests without platform channel).
+    }
+  }
+
+  Future<void> _saveRememberedCredentials(String email, String password) async {
+    try {
+      if (_rememberMe) {
+        await _storage.write(key: _kRememberedEmailKey, value: email);
+        await _storage.write(key: _kRememberedPasswordKey, value: password);
+      } else {
+        await _storage.delete(key: _kRememberedEmailKey);
+        await _storage.delete(key: _kRememberedPasswordKey);
+      }
+    } catch (_) {
+      // Ignore secure storage write errors.
+    }
+  }
 
   Future<void> _login() async {
     final email = _usernameController.text.trim();
@@ -45,6 +84,7 @@ class _LoginScreenState extends State<LoginScreen> {
     setState(() => _submitting = true);
     try {
       final user = await _authRepo.login(email, password, rememberMe: _rememberMe);
+      await _saveRememberedCredentials(email, password);
       if (!mounted) return;
       if (user.assignedBranchId != null && user.assignedBranchId!.isNotEmpty) {
         BranchScope.select(context, branchById(user.assignedBranchId!));
@@ -128,29 +168,11 @@ class _LoginScreenState extends State<LoginScreen> {
                     ],
                   ),
                   const SizedBox(height: 6),
-                  Container(
-                    height: 46,
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: AppColors.borderLight),
-                    ),
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    alignment: Alignment.center,
-                    child: TextField(
-                      controller: emailController,
-                      keyboardType: TextInputType.emailAddress,
-                      style: const TextStyle(fontSize: 14, color: AppColors.textDark),
-                      decoration: const InputDecoration(
-                        hintText: 'vidu@company.com',
-                        hintStyle: TextStyle(fontSize: 14, color: AppColors.textMuted),
-                        border: InputBorder.none,
-                        enabledBorder: InputBorder.none,
-                        focusedBorder: InputBorder.none,
-                        isDense: true,
-                        contentPadding: EdgeInsets.zero,
-                      ),
-                    ),
+                  TextField(
+                    controller: emailController,
+                    keyboardType: TextInputType.emailAddress,
+                    style: _inputTextStyle,
+                    decoration: _inputDecoration('vidu@company.com'),
                   ),
                   if (modalError != null) ...[
                     const SizedBox(height: 12),
@@ -269,6 +291,48 @@ class _LoginScreenState extends State<LoginScreen> {
     );
   }
 
+  static const _inputTextStyle =
+      TextStyle(fontSize: 14, color: AppColors.textDark);
+
+  InputDecoration _inputDecoration(
+    String hint, {
+    bool hasError = false,
+    FaIconData? prefixIcon,
+    Color? prefixColor,
+    Widget? suffixIcon,
+  }) {
+    final border = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(8),
+      borderSide: BorderSide(
+        color: hasError ? AppColors.error : AppColors.borderLight,
+        width: hasError ? 1.5 : 1,
+      ),
+    );
+    return InputDecoration(
+      hintText: hint,
+      hintStyle: const TextStyle(fontSize: 14, color: AppColors.textMuted),
+      filled: true,
+      fillColor: Colors.white,
+      isDense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 15),
+      enabledBorder: border,
+      focusedBorder: border,
+      prefixIconConstraints: const BoxConstraints(minWidth: 41, minHeight: 46),
+      prefixIcon: prefixIcon == null
+          ? null
+          : Center(
+              widthFactor: 1,
+              heightFactor: 1,
+              child: FaIcon(
+                prefixIcon,
+                size: 15,
+                color: prefixColor ?? AppColors.textMuted,
+              ),
+            ),
+      suffixIcon: suffixIcon,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final hasError = _errorMessage != null;
@@ -338,46 +402,14 @@ class _LoginScreenState extends State<LoginScreen> {
                       ),
                       const SizedBox(height: 6),
 
-                      // Input Email: Dùng Row cố định chiều cao 48px căn giữa thẳng hàng 100%
-                      Container(
-                        height: 48,
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
-                            color: hasError ? AppColors.error : AppColors.borderLight,
-                            width: hasError ? 1.5 : 1.0,
-                          ),
-                        ),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            const SizedBox(width: 14),
-                            const FaIcon(
-                              FontAwesomeIcons.envelope,
-                              size: 15,
-                              color: AppColors.textMuted,
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: TextField(
-                                controller: _usernameController,
-                                keyboardType: TextInputType.emailAddress,
-                                style: const TextStyle(fontSize: 14, color: AppColors.textDark),
-                                decoration: const InputDecoration(
-                                  hintText: 'vidu@company.com',
-                                  hintStyle: TextStyle(fontSize: 14, color: AppColors.textMuted),
-                                  border: InputBorder.none,
-                                  enabledBorder: InputBorder.none,
-                                  focusedBorder: InputBorder.none,
-                                  disabledBorder: InputBorder.none,
-                                  isDense: true,
-                                  contentPadding: EdgeInsets.zero,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 14),
-                          ],
+                      TextField(
+                        controller: _usernameController,
+                        keyboardType: TextInputType.emailAddress,
+                        style: _inputTextStyle,
+                        decoration: _inputDecoration(
+                          'vidu@company.com',
+                          hasError: hasError,
+                          prefixIcon: FontAwesomeIcons.envelope,
                         ),
                       ),
                       const SizedBox(height: 16),
@@ -405,63 +437,30 @@ class _LoginScreenState extends State<LoginScreen> {
                       ),
                       const SizedBox(height: 6),
 
-                      // Input Password: Dùng Row cố định chiều cao 48px căn giữa thẳng hàng 100%
-                      Container(
-                        height: 48,
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
-                            color: hasError ? AppColors.error : AppColors.borderLight,
-                            width: hasError ? 1.5 : 1.0,
-                          ),
-                        ),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            const SizedBox(width: 14),
-                            FaIcon(
-                              FontAwesomeIcons.lock,
+                      TextField(
+                        controller: _passwordController,
+                        obscureText: _obscurePassword,
+                        style: _inputTextStyle,
+                        decoration: _inputDecoration(
+                          'Nhập mật khẩu...',
+                          hasError: hasError,
+                          prefixIcon: FontAwesomeIcons.lock,
+                          prefixColor: hasError ? AppColors.error : null,
+                          suffixIcon: IconButton(
+                            tooltip: _obscurePassword
+                                ? 'Hiện mật khẩu'
+                                : 'Ẩn mật khẩu',
+                            onPressed: () => setState(() {
+                              _obscurePassword = !_obscurePassword;
+                            }),
+                            icon: FaIcon(
+                              _obscurePassword
+                                  ? FontAwesomeIcons.eyeSlash
+                                  : FontAwesomeIcons.eye,
                               size: 15,
-                              color: hasError ? AppColors.error : AppColors.textMuted,
+                              color: AppColors.textMuted,
                             ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: TextField(
-                                controller: _passwordController,
-                                obscureText: _obscurePassword,
-                                style: const TextStyle(fontSize: 14, color: AppColors.textDark),
-                                decoration: const InputDecoration(
-                                  hintText: 'Nhập mật khẩu...',
-                                  hintStyle: TextStyle(fontSize: 14, color: AppColors.textMuted),
-                                  border: InputBorder.none,
-                                  enabledBorder: InputBorder.none,
-                                  focusedBorder: InputBorder.none,
-                                  disabledBorder: InputBorder.none,
-                                  isDense: true,
-                                  contentPadding: EdgeInsets.zero,
-                                ),
-                              ),
-                            ),
-                            GestureDetector(
-                              onTap: () {
-                                setState(() {
-                                  _obscurePassword = !_obscurePassword;
-                                });
-                              },
-                              behavior: HitTestBehavior.opaque,
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                                child: FaIcon(
-                                  _obscurePassword
-                                      ? FontAwesomeIcons.eyeSlash
-                                      : FontAwesomeIcons.eye,
-                                  size: 15,
-                                  color: AppColors.textMuted,
-                                ),
-                              ),
-                            ),
-                          ],
+                          ),
                         ),
                       ),
                       const SizedBox(height: 12),
