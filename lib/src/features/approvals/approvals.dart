@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import '../../core/constants/colors.dart';
+import '../../core/network/api_client.dart';
+import '../../core/state/user_scope.dart';
+import '../../core/utils/date_format.dart';
 import '../../core/widgets/branch_selector.dart';
 import '../profile/employee_repository.dart';
 import 'approval_repository.dart';
@@ -12,6 +15,7 @@ enum ShiftRequestStatus { pending, approved, rejected }
 
 class ShiftRequest {
   final String id;
+  final String? branchId;
   final String staffName;
   final String staffRole;
   final String staffAvatar;
@@ -21,10 +25,12 @@ class ShiftRequest {
   final String? swapWithName;
   final String reason;
   final String submittedAt;
+  final String? shiftSwapMode;
   ShiftRequestStatus status;
 
   ShiftRequest({
     required this.id,
+    this.branchId,
     required this.staffName,
     required this.staffRole,
     required this.staffAvatar,
@@ -34,14 +40,22 @@ class ShiftRequest {
     this.swapWithName,
     required this.reason,
     required this.submittedAt,
+    this.shiftSwapMode,
     this.status = ShiftRequestStatus.pending,
   });
+
+  /// Đơn đổi ca ở chế độ tự chấp nhận: BE chặn manager duyệt (chỉ admin ghi hộ
+  /// được), người được nhờ mới có quyền accept/decline.
+  bool get peerMustRespond =>
+      type == ShiftRequestType.swap && shiftSwapMode == 'mutual_acceptance';
 }
 
 // ─── Screen ──────────────────────────────────────────────────────────────────
 
 class ShiftRequestScreen extends StatefulWidget {
-  const ShiftRequestScreen({super.key});
+  final ApprovalRepository? repository;
+  final EmployeeRepository? employeeRepository;
+  const ShiftRequestScreen({super.key, this.repository, this.employeeRepository});
 
   @override
   State<ShiftRequestScreen> createState() => _ShiftRequestScreenState();
@@ -49,9 +63,10 @@ class ShiftRequestScreen extends StatefulWidget {
 
 class _ShiftRequestScreenState extends State<ShiftRequestScreen>
     with SingleTickerProviderStateMixin {
-  final ApprovalRepository _approvalRepo = ApprovalRepository();
+  late final ApprovalRepository _approvalRepo = widget.repository ?? ApprovalRepository();
   late TabController _tabController;
   List<ShiftRequest> _requests = [];
+  String? _loadError;
 
   @override
   void initState() {
@@ -62,17 +77,21 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
 
   Future<void> _fetchPendingRequests() async {
     try {
-      final employees = await EmployeeRepository().getEmployees().catchError((_) => <Map<String, dynamic>>[]);
+      // Danh bạ lỗi không được làm mất danh sách đơn; tên sẽ hiện mã nhân sự.
+      List<Map<String, dynamic>> employees;
+      try {
+        employees = await (widget.employeeRepository ?? EmployeeRepository()).getEmployees();
+      } catch (_) {
+        employees = const [];
+      }
       final empMap = {for (final e in employees) e['id']?.toString() ?? '': e};
 
-      final list = await _approvalRepo.getPending();
+      final list = await _approvalRepo.getRequests();
       if (mounted) {
         final apiRequests = list.map((m) {
           ShiftRequestType t = ShiftRequestType.leave;
           if (m.type == 'advance') {
             t = ShiftRequestType.advance;
-          } else if (m.type == 'overtime') {
-            t = ShiftRequestType.coverMe;
           } else if (m.type == 'shift_swap') {
             t = ShiftRequestType.swap;
           } else if (m.type == 'work_supplement') {
@@ -80,19 +99,23 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
           }
           final emp = empMap[m.employeeId];
           final name = emp?['name']?.toString() ?? 'Nhân sự #${m.employeeId}';
-          final role = emp?['role']?.toString() ?? (m.branchSlug ?? 'Nhân viên');
+          final role = emp?['role']?.toString() ?? 'Nhân viên';
           final avatar = name.trim().split(' ').where((s) => s.isNotEmpty).map((s) => s[0]).take(2).join().toUpperCase();
 
           return ShiftRequest(
             id: m.id,
+            branchId: m.branchId,
             staffName: name,
             staffRole: role,
             staffAvatar: avatar.isNotEmpty ? avatar : 'N',
             type: t,
             currentShift: m.title,
             reason: m.content,
-            submittedAt: m.createdAt ?? 'Vừa xong',
-            status: ShiftRequestStatus.pending,
+            submittedAt: m.createdAt ?? '—',
+            shiftSwapMode: m.shiftSwapMode,
+            status: m.status == 'approved'
+                ? ShiftRequestStatus.approved
+                : m.status == 'rejected' ? ShiftRequestStatus.rejected : ShiftRequestStatus.pending,
           );
         }).toList();
 
@@ -100,10 +123,15 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
           // Chỉ dùng dữ liệu API thật; API rỗng thì thay toàn bộ bằng rỗng
           // để hiện empty state, không trộn/giữ mock.
           _requests = apiRequests;
+          _loadError = null;
         });
       }
-    } catch (_) {
-      // API lỗi thì giữ nguyên danh sách hiện tại (rỗng) để hiện empty state.
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _loadError = e is ApiException ? e.message : 'Không tải được danh sách yêu cầu';
+        });
+      }
     }
   }
 
@@ -120,11 +148,28 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
   List<ShiftRequest> get _rejectedRequests =>
       _requests.where((r) => r.status == ShiftRequestStatus.rejected).toList();
 
-  void _approve(ShiftRequest request) {
-    _approvalRepo.approve(request.id).catchError((_) {});
+  Future<void> _approve(ShiftRequest request) async {
+    try {
+      await _approvalRepo.approve(request.id);
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(backgroundColor: AppColors.error, content: Text('❌ ${e.message}')),
+      );
+      return;
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(backgroundColor: AppColors.error, content: Text('❌ Không duyệt được: $e')),
+      );
+      return;
+    }
+    if (!mounted) return;
     setState(() => request.status = ShiftRequestStatus.approved);
     final text = request.type == ShiftRequestType.swap
-        ? '✅ Quản lý đã duyệt đồng ý hộ đổi ca cho ${request.staffName}'
+        // Duyệt đổi ca là lệnh đổi lịch phân ca thật (integration-service gọi
+        // /api/shifts/swap trước khi ghi approved), không chỉ chốt mẫu đơn.
+        ? '✅ Đã duyệt đổi ca và cập nhật lịch phân ca của ${request.staffName}'
         : '✅ Đã duyệt yêu cầu của ${request.staffName}';
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -134,8 +179,23 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
     );
   }
 
-  void _reject(ShiftRequest request) {
-    _approvalRepo.reject(request.id).catchError((_) {});
+  Future<void> _reject(ShiftRequest request) async {
+    try {
+      await _approvalRepo.reject(request.id);
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(backgroundColor: AppColors.error, content: Text('❌ ${e.message}')),
+      );
+      return;
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(backgroundColor: AppColors.error, content: Text('❌ Không từ chối được: $e')),
+      );
+      return;
+    }
+    if (!mounted) return;
     setState(() => request.status = ShiftRequestStatus.rejected);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -147,10 +207,16 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
 
   @override
   Widget build(BuildContext context) {
+    final bool isAdmin = UserScope.isAdmin(context);
+    final String pageTitle = isAdmin ? 'Phê duyệt yêu cầu' : 'Duyệt yêu cầu chi nhánh';
+    // Chỉ Admin/Manager mới có quyền duyệt ⇒ nhân viên vào màn này (deep link)
+    // không thấy nút Duyệt/Từ chối.
+    final bool canReview = UserScope.canManage(context);
+
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
-        title: const Text('Phê duyệt yêu cầu nhân sự'),
+        title: Text(pageTitle),
         backgroundColor: Colors.white,
         centerTitle: true,
         elevation: 0,
@@ -181,7 +247,7 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
             child: TabBarView(
               controller: _tabController,
               children: [
-                _buildRequestList(_pendingRequests, showActions: true),
+                _buildRequestList(_pendingRequests, showActions: canReview),
                 _buildRequestList(_approvedRequests, showActions: false),
                 _buildRequestList(_rejectedRequests, showActions: false),
               ],
@@ -199,15 +265,33 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
       child: requests.isEmpty
           ? ListView(
               physics: const AlwaysScrollableScrollPhysics(),
-              children: const [
-                SizedBox(height: 120),
+              children: [
+                const SizedBox(height: 120),
                 Center(
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      FaIcon(FontAwesomeIcons.inbox, size: 52, color: AppColors.textSecondary),
-                      SizedBox(height: 10),
-                      Text('Không có yêu cầu nào', style: TextStyle(color: AppColors.textSecondary, fontSize: 14)),
+                      FaIcon(
+                        _loadError != null ? FontAwesomeIcons.cloudBolt : FontAwesomeIcons.inbox,
+                        size: 52,
+                        color: _loadError != null ? AppColors.error : AppColors.textSecondary,
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        _loadError ?? 'Không có yêu cầu nào',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: _loadError != null ? AppColors.error : AppColors.textSecondary,
+                          fontSize: 14,
+                        ),
+                      ),
+                      if (_loadError != null) ...[
+                        const SizedBox(height: 6),
+                        const Text(
+                          'Kéo xuống để thử lại.',
+                          style: TextStyle(color: AppColors.textSecondary, fontSize: 12),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -220,6 +304,44 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
               itemBuilder: (context, index) => _buildRequestCard(requests[index], showActions: showActions),
             ),
     );
+  }
+
+  bool _canDelete(ShiftRequest request) {
+    final user = UserScope.currentUser(context);
+    return request.status == ShiftRequestStatus.pending &&
+        (user?.role == 'admin' || (user?.role == 'manager' && user?.assignedBranchId != null && user?.assignedBranchId == request.branchId));
+  }
+
+  Future<void> _deleteRequest(ShiftRequest request, BuildContext sheetContext) async {
+    if (!_canDelete(request)) return;
+    var deleting = false;
+    String? error;
+    final deleted = await showDialog<bool>(context: context, barrierDismissible: false, builder: (dialogContext) => StatefulBuilder(builder: (context, update) => PopScope(
+      canPop: !deleting,
+      child: AlertDialog(
+        title: const Text('Xác nhận xóa đơn'),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('Xóa đơn đang chờ của ${request.staffName}? Thao tác này không thể hoàn tác.'),
+          if (error != null) Padding(padding: const EdgeInsets.only(top: 12), child: Text(error!, style: const TextStyle(color: AppColors.error))),
+        ]),
+        actions: [
+          TextButton(onPressed: deleting ? null : () => Navigator.pop(dialogContext, false), child: const Text('Hủy')),
+          FilledButton(onPressed: deleting ? null : () async {
+            update(() { deleting = true; error = null; });
+            try {
+              await _approvalRepo.deleteRequest(request.id);
+              if (dialogContext.mounted) Navigator.pop(dialogContext, true);
+            } catch (exception) {
+              if (dialogContext.mounted) update(() { deleting = false; error = exception is ApiException ? exception.message : 'Không xóa được đơn yêu cầu'; });
+            }
+          }, child: Text(deleting ? 'Đang xóa...' : 'Xác nhận xóa')),
+        ],
+      ),
+    )));
+    if (deleted != true || !mounted) return;
+    setState(() => _requests.removeWhere((row) => row.id == request.id));
+    if (sheetContext.mounted) Navigator.pop(sheetContext);
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Đã xóa đơn yêu cầu')));
   }
 
   void _showRequestDetail(ShiftRequest request) {
@@ -261,6 +383,9 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
         }
 
         final isPending = request.status == ShiftRequestStatus.pending;
+        // BE chặn manager duyệt đơn đổi ca tự chấp nhận (403 "Đơn này do nhân viên
+        // đích phản hồi") — ẩn 2 nút, chỉ admin còn quyền ghi hộ.
+        final canActOnThis = !request.peerMustRespond || UserScope.isAdmin(context);
 
         return Container(
           padding: EdgeInsets.only(
@@ -384,25 +509,23 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
                       _buildDetailRow(FontAwesomeIcons.arrowRightArrowLeft, 'Đổi sang', request.targetShift!),
                     if (request.swapWithName != null)
                       _buildDetailRow(FontAwesomeIcons.person, 'Người liên quan', request.swapWithName!),
-                    const SizedBox(height: 4),
                     _buildDetailRow(FontAwesomeIcons.message, 'Lý do', request.reason),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        const FaIcon(FontAwesomeIcons.clock, size: 13, color: AppColors.textSecondary),
-                        const SizedBox(width: 4),
-                        Text(
-                          'Gửi lúc: ${request.submittedAt}',
-                          style: const TextStyle(fontSize: 11, color: AppColors.textSecondary),
-                        ),
-                      ],
-                    ),
+                    _buildDetailRow(FontAwesomeIcons.clock, 'Gửi lúc', _formatDateTime(request.submittedAt)),
                   ],
                 ),
               ),
               const SizedBox(height: 20),
+              if (_canDelete(request)) ...[
+                OutlinedButton.icon(
+                  onPressed: () => _deleteRequest(request, ctx),
+                  icon: const Icon(Icons.delete_outline),
+                  label: const Text('Xóa đơn'),
+                  style: OutlinedButton.styleFrom(foregroundColor: AppColors.error),
+                ),
+                const SizedBox(height: 12),
+              ],
               // 2 nút xác nhận: Từ chối & Phê duyệt
-              if (isPending) ...[
+              if (isPending && canActOnThis) ...[
                 Row(
                   children: [
                     Expanded(
@@ -438,6 +561,36 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
                           padding: const EdgeInsets.symmetric(vertical: 12),
                         ),
                       ),
+                    ),
+                  ],
+                ),
+              ] else if (isPending) ...[
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.blue.shade50,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: Colors.blue.shade200),
+                  ),
+                  child: const Text(
+                    'Đơn đổi ca này do nhân viên được nhờ tự phản hồi.',
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AppColors.textPrimary),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    const Spacer(),
+                    ElevatedButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppColors.primary,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                      ),
+                      child: const Text('Đóng'),
                     ),
                   ],
                 ),
@@ -601,11 +754,7 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
                   if (request.swapWithName != null)
                     _buildDetailRow(FontAwesomeIcons.person, 'Người liên quan', request.swapWithName!),
                   _buildDetailRow(FontAwesomeIcons.message, 'Lý do', request.reason),
-                  const SizedBox(height: 4),
-                  Text(
-                    '🕐 Gửi lúc: ${request.submittedAt}',
-                    style: const TextStyle(fontSize: 11, color: AppColors.textSecondary),
-                  ),
+                  _buildDetailRow(FontAwesomeIcons.clock, 'Gửi lúc', _formatDateTime(request.submittedAt)),
                 ],
               ),
             ),
@@ -668,17 +817,38 @@ class _ShiftRequestScreenState extends State<ShiftRequestScreen>
     );
   }
 
+  String _formatDateTime(String? raw) {
+    final trimmed = raw?.trim() ?? '';
+    if (trimmed.isEmpty || trimmed == '—') return '—';
+    // Đọc được cả DD/MM/YYYY HH:mm lẫn ISO của dữ liệu cũ.
+    final dt = parseVnDate(trimmed);
+    if (dt == null) return trimmed;
+    return vnDateTime(dt);
+  }
+
   Widget _buildDetailRow(FaIconData icon, String label, String value) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          FaIcon(icon, size: 14, color: AppColors.textSecondary),
-          const SizedBox(width: 6),
-          Text('$label: ', style: const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
+          Container(
+            width: 20,
+            alignment: Alignment.centerLeft,
+            child: FaIcon(icon, size: 13, color: AppColors.textSecondary),
+          ),
+          SizedBox(
+            width: 76,
+            child: Text(
+              '$label:',
+              style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
+            ),
+          ),
           Expanded(
-            child: Text(value, style: const TextStyle(fontSize: 12, color: AppColors.textPrimary, fontWeight: FontWeight.w500)),
+            child: Text(
+              value,
+              style: const TextStyle(fontSize: 12, color: AppColors.textPrimary, fontWeight: FontWeight.w600),
+            ),
           ),
         ],
       ),

@@ -2,11 +2,16 @@ import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../core/constants/colors.dart';
+import '../../core/models/branch.dart';
 import '../../core/models/user.dart';
+import '../../core/network/api_client.dart';
 import '../../core/services/upload_service.dart';
 import '../../core/state/branch_scope.dart';
 import '../../core/state/user_scope.dart';
+import '../../core/utils/image_helper.dart';
+import '../../core/utils/date_format.dart';
 import '../auth/auth_repository.dart';
+import '../schedule/shift_repository.dart' show toIsoDate;
 import 'employee_repository.dart';
 
 class PersonalInfoScreen extends StatefulWidget {
@@ -55,7 +60,7 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
     _nameCtrl = TextEditingController(text: widget.name);
     _phoneCtrl = TextEditingController(text: widget.phone);
     // Không tự điền mẫu — thiếu dữ liệu thì để '' và hiện hint 'Chưa cập nhật'.
-    _birthDate = widget.user?.birthDate ?? '';
+    _birthDate = toVnDate(widget.user?.birthDate);
     _gender = widget.user?.gender ?? '';
     _province = widget.user?.province ?? '';
     _ward = widget.user?.ward ?? '';
@@ -63,12 +68,33 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
     _bankAcc = widget.user?.bankAccountNumber ?? '';
     _bankName = widget.user?.bankName ?? '';
     _cccd = widget.user?.cccd ?? '';
-    _issueDate = widget.user?.issueDate ?? '';
+    _issueDate = toVnDate(widget.user?.issueDate);
     _issuePlace = widget.user?.issuePlace ?? '';
-    _avatarUrl = widget.user?.avatarUrl;
-    _cccdFrontUrl = widget.user?.cccdFrontUrl;
+    // Avatar, CCCD mặt trước và SĐT chỉ có trong hồ sơ nhân sự
+    // (GET /api/employees/:employeeId), token user không còn các trường này.
     _cccdBackUrl = widget.user?.cccdBackUrl;
     _cccdCtrl = TextEditingController(text: _cccd);
+    _loadEmployeeMedias();
+  }
+
+  Future<void> _loadEmployeeMedias() async {
+    final employeeId = widget.user?.employeeId;
+    if (employeeId == null || employeeId.isEmpty) return;
+    Map<String, dynamic>? data;
+    try {
+      data = await EmployeeRepository().getEmployee(employeeId);
+    } catch (_) {
+      return;
+    }
+    if (data == null || !mounted) return;
+    final profile = data;
+    setState(() {
+      _avatarUrl = profile['avatar']?.toString();
+      _cccdFrontUrl = profile['cccdFront']?.toString();
+      _cccdBackUrl = profile['cccdBack']?.toString() ?? _cccdBackUrl;
+      final phone = profile['phone']?.toString() ?? '';
+      if (phone.isNotEmpty) _phoneCtrl.text = phone;
+    });
   }
 
   @override
@@ -77,6 +103,24 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
     _phoneCtrl.dispose();
     _cccdCtrl.dispose();
     super.dispose();
+  }
+
+  DateTime _pickerDate(String ddMmYyyy, DateTime fallback) =>
+      parseVnDate(ddMmYyyy) ?? fallback;
+
+  String _errorText(Object e) =>
+      e is ApiException ? e.message : 'Không kết nối được máy chủ, vui lòng thử lại.';
+
+  void _showError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        backgroundColor: AppColors.error,
+        content: Text('❌ $message'),
+        duration: const Duration(seconds: 4),
+      ),
+    );
   }
 
   void _handleAutoLeave() {
@@ -93,14 +137,29 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
             onPressed: () async {
               Navigator.pop(ctx);
               final current = UserScope.currentUser(context);
-              if (current != null) {
-                await EmployeeRepository().leaveJob(current.id).catchError((_) {});
-                if (!mounted) return;
-                UserScope.setUser(context, null);
+              if (current == null) {
+                _showError('Không xác định được người dùng đang đăng nhập.');
+                return;
               }
-              await AuthRepository().logout().catchError((_) {});
+              final employeeId = current.employeeId;
+              if (employeeId == null || employeeId.isEmpty) {
+                _showError('Tài khoản chưa gắn hồ sơ nhân sự.');
+                return;
+              }
+              try {
+                await EmployeeRepository().leaveJob(employeeId);
+              } catch (e) {
+                _showError('Chưa ghi nhận thôi việc: ${_errorText(e)}');
+                return;
+              }
               if (!mounted) return;
-              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(backgroundColor: AppColors.error, content: Text('✅ Đã xác nhận — bạn đã đăng xuất khỏi hệ thống.')));
+              // Đã ghi nhận thôi việc thì phải đăng xuất được, kể cả khi API logout lỗi.
+              try {
+                await AuthRepository().logout();
+              } catch (_) {}
+              if (!mounted) return;
+              UserScope.setUser(context, null);
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(backgroundColor: AppColors.error, content: Text('✅ Đã xác nhận thôi việc — bạn đã đăng xuất khỏi hệ thống.')));
               Navigator.pop(context);
             },
             child: const Text('Xác nhận nghỉ', style: TextStyle(color: Colors.white)),
@@ -111,44 +170,89 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
   }
 
   Future<void> _toggleEdit() async {
-    if (_isEditing) {
-      // Lưu qua API thật với await/try-catch đàng hoàng.
-      final current = UserScope.currentUser(context);
-      final newPhone = _phoneCtrl.text.trim();
-      final newName = _nameCtrl.text.trim();
-      setState(() {
-        _cccd = _cccdCtrl.text.trim();
-        _isEditing = false;
-      });
-      if (current != null) {
-        try {
-          await EmployeeRepository().updateEmployee(current.id, {
-            if (newName.isNotEmpty) 'name': newName,
-            if (newPhone.isNotEmpty) 'phone': newPhone,
-            'cccd': _cccd,
-            if (_avatarUrl != null) 'avatarUrl': _avatarUrl,
-            if (_cccdFrontUrl != null) 'cccdFrontUrl': _cccdFrontUrl,
-            if (_cccdBackUrl != null) 'cccdBackUrl': _cccdBackUrl,
-          });
-          if (!mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(backgroundColor: AppColors.success, content: Text('✅ Đã lưu thông tin cá nhân')));
-        } catch (_) {
-          if (!mounted) return;
-          setState(() => _isEditing = true);
-          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(backgroundColor: AppColors.error, content: Text('❌ Lưu thất bại, vui lòng thử lại')));
-        }
-      } else {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(backgroundColor: AppColors.error, content: Text('❌ Không xác định được người dùng')));
-      }
-    } else {
+    if (!_isEditing) {
       setState(() => _isEditing = true);
+      return;
     }
+    final current = UserScope.currentUser(context);
+    if (current == null) {
+      _showError('Không xác định được người dùng đang đăng nhập.');
+      return;
+    }
+    final newName = _nameCtrl.text.trim();
+    final newPhone = _phoneCtrl.text.trim();
+    final newCccd = _cccdCtrl.text.trim();
+    final employeeId = current.employeeId;
+    if (employeeId == null || employeeId.isEmpty) {
+      _showError('Tài khoản chưa gắn hồ sơ nhân sự.');
+      return;
+    }
+    try {
+      // Backend chỉ nhận avatar/cccdFront/cccdBack; gửi *Url sẽ bị 403.
+      // Ngày phải là YYYY-MM-DD và phải là null khi chưa có (chuỗi rỗng bị 400).
+      final birthDate = toIsoDate(_birthDate);
+      final issueDate = toIsoDate(_issueDate);
+      await EmployeeRepository().updateEmployee(employeeId, {
+        'name': newName,
+        'phone': newPhone,
+        'cccd': newCccd,
+        'birthDate': birthDate.isEmpty ? null : birthDate,
+        'issueDate': issueDate.isEmpty ? null : issueDate,
+        if (_avatarUrl != null) 'avatar': _avatarUrl,
+        if (_cccdFrontUrl != null) 'cccdFront': _cccdFrontUrl,
+        if (_cccdBackUrl != null) 'cccdBack': _cccdBackUrl,
+      });
+    } catch (e) {
+      _showError('Lưu thất bại: ${_errorText(e)}');
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _cccd = newCccd;
+      _isEditing = false;
+    });
+    // Đồng bộ lại UserScope để tên/CCCD mới hiện ngay ở mọi màn hình.
+    UserScope.setUser(
+      context,
+      current.copyWith(
+        name: newName.isNotEmpty ? newName : null,
+        cccd: newCccd,
+        birthDate: _birthDate,
+        issueDate: _issueDate,
+        cccdBackUrl: _cccdBackUrl,
+      ),
+    );
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(backgroundColor: AppColors.success, content: Text('✅ Đã lưu thông tin cá nhân')));
+  }
+
+  String _formatDate(DateTime d) => vnDate(d);
+
+  Future<void> _pickBirthDate() async {
+    final now = DateTime.now();
+    final first = DateTime(1950);
+    var init = _pickerDate(_birthDate, now);
+    if (init.isAfter(now)) init = now;
+    if (init.isBefore(first)) init = first;
+    final d = await showDatePicker(context: context, initialDate: init, firstDate: first, lastDate: now);
+    if (d == null || !mounted) return;
+    setState(() => _birthDate = _formatDate(d));
+  }
+
+  Future<void> _pickIssueDate() async {
+    final now = DateTime.now();
+    final first = DateTime(1950);
+    var init = _pickerDate(_issueDate, now);
+    if (init.isAfter(now)) init = now;
+    if (init.isBefore(first)) init = first;
+    final d = await showDatePicker(context: context, initialDate: init, firstDate: first, lastDate: now);
+    if (d == null || !mounted) return;
+    setState(() => _issueDate = _formatDate(d));
   }
 
   Future<void> _pickAndUploadPhoto({
     required String title,
     required String folder,
+    required String field,
     required ValueChanged<String> onUploaded,
   }) async {
     final source = await showModalBottomSheet<ImageSource>(
@@ -192,7 +296,7 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
               children: [
                 SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white)),
                 SizedBox(width: 12),
-                Text('Đang tải ảnh lên Cloudinary...'),
+                Text('Đang tải ảnh lên máy chủ...'),
               ],
             ),
             duration: Duration(seconds: 4),
@@ -200,38 +304,54 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
         );
       }
       final url = await UploadService().pickAndUploadImage(source: source, folder: folder);
-      if (url != null && mounted) {
-        onUploaded(url);
-        final current = UserScope.currentUser(context);
-        if (current != null) {
-          await EmployeeRepository().updateEmployee(current.id, {
-            if (_avatarUrl != null) 'avatarUrl': _avatarUrl,
-            if (_cccdFrontUrl != null) 'cccdFrontUrl': _cccdFrontUrl,
-            if (_cccdBackUrl != null) 'cccdBackUrl': _cccdBackUrl,
-          }).catchError((_) => <String, dynamic>{});
-        }
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            backgroundColor: AppColors.success,
-            content: Text('✓ Tải ảnh lên Cloudinary thành công!'),
-            duration: Duration(seconds: 2),
-          ),
-        );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      if (url == null) return;
+      final current = UserScope.currentUser(context);
+      if (current == null) {
+        _showError('Không xác định được người dùng đang đăng nhập.');
+        return;
       }
+      final employeeId = current.employeeId;
+      if (employeeId == null || employeeId.isEmpty) {
+        _showError('Tài khoản chưa gắn hồ sơ nhân sự.');
+        return;
+      }
+      // Ảnh đã lên máy chủ nhưng chưa gắn vào hồ sơ thì vẫn là chưa lưu.
+      await EmployeeRepository().updateEmployee(employeeId, {field: url});
+      if (!mounted) return;
+      onUploaded(url);
+      // Chỉ CCCD mặt sau là còn lưu trong user; avatar/CCCD trước lấy từ hồ sơ.
+      if (field == 'cccdBack') {
+        UserScope.setUser(context, current.copyWith(cccdBackUrl: url));
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppColors.success,
+          content: Text('✓ Đã tải ảnh lên và lưu vào hồ sơ!'),
+          duration: Duration(seconds: 2),
+        ),
+      );
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Lỗi tải ảnh: $e')),
-        );
-      }
+      _showError('Lỗi tải ảnh: ${_errorText(e)}');
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    // Dòng phụ của thẻ đầu trang: chi nhánh thay cho email.
+    // Admin: scope đang xem. Manager/Staff: chi nhánh ghim (branchId) của tài
+    // khoản, map id→name qua cache branches; cache-miss thì in id viết hoa.
+    final me = UserScope.currentUser(context) ?? widget.user;
+    final pinned = me?.assignedBranchId?.trim() ?? '';
+    String branchLabel = BranchScope.label(context);
+    if (me != null && !me.isAdmin && pinned.isNotEmpty) {
+      final lower = pinned.toLowerCase();
+      final resolved = branches.any((b) =>
+          b.id == pinned || b.code.toLowerCase() == lower);
+      branchLabel = resolved ? branchById(pinned).name : pinned.toUpperCase();
+    }
+
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
@@ -263,6 +383,7 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
                 onTap: () => _pickAndUploadPhoto(
                   title: 'Cập nhật ảnh đại diện',
                   folder: 'hrm/avatars',
+                  field: 'avatar',
                   onUploaded: (url) => setState(() => _avatarUrl = url),
                 ),
                 child: Stack(
@@ -270,10 +391,8 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
                     CircleAvatar(
                       radius: 32,
                       backgroundColor: AppColors.primary.withValues(alpha: 0.12),
-                      backgroundImage: (_avatarUrl != null && _avatarUrl!.isNotEmpty)
-                          ? NetworkImage(_avatarUrl!)
-                          : null,
-                      child: (_avatarUrl == null || _avatarUrl!.isEmpty)
+                      backgroundImage: parseImageProvider(_avatarUrl),
+                      child: parseImageProvider(_avatarUrl) == null
                           ? FaIcon(widget.isManager ? FontAwesomeIcons.userShield : FontAwesomeIcons.person, color: AppColors.primary, size: 32)
                           : null,
                     ),
@@ -293,9 +412,7 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
               Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(_nameCtrl.text, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
                 const SizedBox(height: 4),
-                Text(widget.email, style: const TextStyle(fontSize: 12, color: AppColors.textSecondary), overflow: TextOverflow.ellipsis),
-                const SizedBox(height: 4),
-                Container(padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3), decoration: BoxDecoration(color: AppColors.primary.withValues(alpha: 0.08), borderRadius: BorderRadius.circular(20)), child: Text(BranchScope.label(context), style: const TextStyle(fontSize: 11, color: AppColors.primary, fontWeight: FontWeight.bold))),
+                Text(branchLabel, style: const TextStyle(fontSize: 12, color: AppColors.textSecondary), maxLines: 1, overflow: TextOverflow.ellipsis),
               ])),
             ]),
           ),
@@ -304,7 +421,7 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
           _card(children: [
             _editableRow('Họ và tên', _nameCtrl, FontAwesomeIcons.user, enabled: _isEditing),
             _divider(),
-            _row('Ngày sinh', _birthDate, FontAwesomeIcons.cakeCandles, onTap: _isEditing ? () async { final d = await showDatePicker(context: context, initialDate: DateTime(1998, 3, 15), firstDate: DateTime(1950), lastDate: DateTime.now()); if (d != null) setState(() => _birthDate = '${d.day.toString().padLeft(2,'0')}/${d.month.toString().padLeft(2,'0')}/${d.year}'); } : null),
+            _row('Ngày sinh', toVnDate(_birthDate), FontAwesomeIcons.cakeCandles, onTap: _isEditing ? _pickBirthDate : null),
             _divider(),
             _row('Giới tính', _gender, FontAwesomeIcons.restroom),
             _divider(),
@@ -333,7 +450,7 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
           _card(children: [
             _editableRow('Số CCCD', _cccdCtrl, FontAwesomeIcons.idCard, enabled: _isEditing),
             _divider(),
-            _row('Ngày cấp', _issueDate, FontAwesomeIcons.calendarDays, onTap: _isEditing ? () async { final d = await showDatePicker(context: context, initialDate: DateTime(2021, 5, 20), firstDate: DateTime(2000), lastDate: DateTime.now()); if (d != null) setState(() => _issueDate = '${d.day.toString().padLeft(2,'0')}/${d.month.toString().padLeft(2,'0')}/${d.year}'); } : null),
+            _row('Ngày cấp', toVnDate(_issueDate), FontAwesomeIcons.calendarDays, onTap: _isEditing ? _pickIssueDate : null),
             _divider(),
             _row('Nơi cấp', _issuePlace, FontAwesomeIcons.locationDot),
             _divider(),
@@ -348,6 +465,7 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
                   _pickAndUploadPhoto(
                     title: 'Tải ảnh CCCD mặt trước',
                     folder: 'hrm/cccd',
+                    field: 'cccdFront',
                     onUploaded: (url) => setState(() => _cccdFrontUrl = url),
                   );
                 }),
@@ -356,6 +474,7 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
                   _pickAndUploadPhoto(
                     title: 'Tải ảnh CCCD mặt sau',
                     folder: 'hrm/cccd',
+                    field: 'cccdBack',
                     onUploaded: (url) => setState(() => _cccdBackUrl = url),
                   );
                 }),
@@ -399,39 +518,46 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
         child: Row(children: [
           FaIcon(icon, size: 18, color: AppColors.textSecondary),
           const SizedBox(width: 10),
-          SizedBox(width: 110, child: Text(label, style: const TextStyle(fontSize: 12, color: AppColors.textSecondary, fontWeight: FontWeight.w600))),
+          SizedBox(width: 120, child: Text(label, style: const TextStyle(fontSize: 12, color: AppColors.textSecondary, fontWeight: FontWeight.w600))),
           Expanded(child: enabled ? TextField(controller: ctrl, textAlign: TextAlign.right, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold), decoration: const InputDecoration(isDense: true, border: InputBorder.none, contentPadding: EdgeInsets.zero)) : Text(ctrl.text, textAlign: TextAlign.right, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold), overflow: TextOverflow.ellipsis)),
         ]),
       );
 
   Widget _divider() => Divider(height: 1, indent: 46, color: Colors.grey.shade200);
 
-  Widget _cccdThumb(String label, String? url, VoidCallback onTap) => InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        child: Container(
-          width: 70,
-          height: 48,
-          decoration: BoxDecoration(
-            color: (url != null && url.isNotEmpty) ? Colors.transparent : Colors.green.shade50,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: (url != null && url.isNotEmpty) ? AppColors.primary : Colors.green.shade200),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: (url != null && url.isNotEmpty)
-              ? Image.network(
-                  url,
+  Widget _cccdThumb(String label, String? url, VoidCallback onTap) {
+    final imageProvider = parseImageProvider(url);
+    final hasImage = imageProvider != null;
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        width: 70,
+        height: 48,
+        decoration: BoxDecoration(
+          color: hasImage ? Colors.transparent : Colors.green.shade50,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: hasImage ? AppColors.primary : Colors.green.shade200),
+          image: hasImage
+              ? DecorationImage(
+                  image: imageProvider,
                   fit: BoxFit.cover,
-                  errorBuilder: (_, __, ___) => const Center(child: Icon(Icons.broken_image, size: 18, color: Colors.grey)),
                 )
-              : Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const FaIcon(FontAwesomeIcons.camera, size: 14, color: Colors.green),
-                    const SizedBox(height: 2),
-                    Text(label, style: const TextStyle(fontSize: 9, color: Colors.green, fontWeight: FontWeight.w600)),
-                  ],
-                ),
+              : null,
         ),
-      );
+        clipBehavior: Clip.antiAlias,
+        child: hasImage
+            ? null
+            : Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const FaIcon(FontAwesomeIcons.camera, size: 14, color: Colors.green),
+                  const SizedBox(height: 2),
+                  Text(label, style: const TextStyle(fontSize: 9, color: Colors.green, fontWeight: FontWeight.w600)),
+                ],
+              ),
+      ),
+    );
+  }
 }

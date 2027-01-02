@@ -1,52 +1,74 @@
 /// Chi nhánh doanh nghiệp trong hệ thống HRM On-Premises.
+///
+/// organization-service trả `id, branchCode, name, address, status`; không còn
+/// `slug`/`branchSlug` ở bất kỳ tầng nào, mọi filter theo chi nhánh dùng `id`
+/// (UUID) của branch.
 class Branch {
   final String id;
-  final String slug; // khớp branchSlug trên Web Portal (VD: hn-1)
-  final String code; // mã rút gọn (VD: HN-1)
+
+  /// Mã nghiệp vụ chi nhánh (VD: CN-00001) — đúng cột `branchCode` của backend.
+  final String branchCode;
   final String name;
   final String address;
 
   const Branch({
     required this.id,
-    required this.slug,
-    required this.code,
+    required this.branchCode,
     required this.name,
     required this.address,
   });
+
+  /// Nhãn ngắn dùng cho UI (viết hoa, lọc cache...).
+  String get code => branchCode;
+
+  factory Branch.fromJson(Map<String, dynamic> json) {
+    final id = json['id']?.toString() ?? '';
+    final branchCode = json['branchCode']?.toString() ?? id;
+    final name = json['name']?.toString() ??
+        (branchCode.isNotEmpty ? 'Chi nhánh $branchCode' : 'Chi nhánh');
+    return Branch(
+      id: id,
+      branchCode: branchCode,
+      name: name,
+      address: json['address']?.toString() ?? '',
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'branchCode': branchCode,
+        'name': name,
+        'address': address,
+      };
 }
 
-/// Danh sách chi nhánh chuẩn hóa cho hệ thống HRM nội bộ.
-const List<Branch> kBranches = [
-  Branch(
-    id: '01',
-    slug: 'hn-1',
-    code: 'HN-1',
-    name: 'Chi nhánh Hoàn Kiếm',
-    address: '12 Tràng Thi, Hoàn Kiếm, Hà Nội',
-  ),
-  Branch(
-    id: '02',
-    slug: 'hn-2',
-    code: 'HN-2',
-    name: 'Chi nhánh Cầu Giấy',
-    address: '88 Cầu Giấy, Q. Cầu Giấy, Hà Nội',
-  ),
-  Branch(
-    id: '03',
-    slug: 'dn-1',
-    code: 'DN-1',
-    name: 'Chi nhánh Đà Nẵng',
-    address: '120 Nguyễn Văn Linh, Q. Hải Châu, Đà Nẵng',
-  ),
-];
+/// Cache danh sách chi nhánh được tải từ API / DB thật
+List<Branch> _cachedBranches = [];
 
-/// Lấy danh sách chi nhánh công ty
-List<Branch> get branches => kBranches;
+/// Cập nhật cache chi nhánh thật
+void updateBranchCache(List<Branch> branches) {
+  _cachedBranches = List.unmodifiable(branches);
+}
 
-/// Lấy branch theo id hoặc slug (mặc định là chi nhánh Hoàn Kiếm).
-Branch branchById(String id) {
-  return kBranches.firstWhere(
-    (b) => b.id == id || b.slug == id,
-    orElse: () => kBranches.first,
+/// Lấy danh sách chi nhánh đã tải từ server
+List<Branch> get branches => _cachedBranches;
+
+/// Lấy branch theo id hoặc branchCode từ cache; không có trong cache thì trả
+/// đối tượng tạm mang đúng id đó (không bịa tên chi nhánh).
+Branch branchById(String idOrCode) {
+  final query = idOrCode.trim();
+  final lower = query.toLowerCase();
+
+  for (final b in _cachedBranches) {
+    if (b.id == query || b.branchCode.toLowerCase() == lower) {
+      return b;
+    }
+  }
+
+  return Branch(
+    id: query,
+    branchCode: query,
+    name: query,
+    address: '',
   );
 }

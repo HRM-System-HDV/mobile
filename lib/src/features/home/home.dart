@@ -1,33 +1,37 @@
 import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+import 'package:go_router/go_router.dart';
+import 'package:network_info_plus/network_info_plus.dart';
 import '../../core/constants/colors.dart';
 import '../../core/config/company.dart';
 import '../../core/state/branch_scope.dart';
 import '../../core/state/user_scope.dart';
 import '../../core/models/user.dart';
+import '../../core/network/api_client.dart';
+import '../../core/services/notification_service.dart';
+import '../../core/services/attendance_wifi.dart';
+import '../../core/utils/image_helper.dart';
+import '../../core/utils/date_format.dart';
 import '../schedule/schedule.dart';
-import '../salary/salary.dart';
-import '../leave_request/leave.dart';
-import '../schedule/registration.dart';
 import '../tasks/task_service.dart';
 import '../tasks/task_repository.dart';
-import '../tasks/tasks.dart';
 import '../attendance/attendance_repository.dart';
+import '../attendance/double_attendance_button.dart';
 import '../schedule/shift_repository.dart';
 import '../wifi_config/wifi_config_repository.dart';
+import '../profile/employee_repository.dart';
 
 class HomeScreen extends StatefulWidget {
   final UserModel currentUser;
+  final ShiftRepository? shiftRepository;
+  final bool isVisible;
   final Function(int tabIndex)? onNavigateToTab;
 
   const HomeScreen({
     super.key,
-    this.currentUser = const UserModel(
-      name: 'Nguyễn Thu Hà',
-      email: 'nhanvien@company.com',
-      role: 'staff',
-      roleTitle: 'Nhân viên',
-    ),
+    required this.currentUser,
+    this.isVisible = true,
+    this.shiftRepository,
     this.onNavigateToTab,
   });
 
@@ -39,14 +43,30 @@ class _HomeScreenState extends State<HomeScreen> {
   ShiftDetail? _checkedInShift;
   DateTime? _checkedInTime;
   List<ApiShiftModel> _todayShifts = [];
+  /// Tên ca mẫu theo `templateId` — `/api/shifts` chỉ trả id, không trả tên.
+  Map<String, String> _templateNames = const {};
   final WifiConfigRepository _wifiRepo = WifiConfigRepository();
   final TaskRepository _taskRepo = TaskRepository();
   List<WifiConfigModel> _wifiConfigs = [];
   List<TaskModel> _homeTasks = [];
   String? _loadedWifiBranchKey;
-  String? _loadedTaskBranchKey;
+  String? _loadedShiftUserKey;
+  String? _shiftsError;
+  String? _wifiError;
+  String? _tasksError;
+  String? _hardwareBssid;
+  String? _hardwareSsid;
+  bool _usingSimulatorWifi = false;
+
+  /// Đơn giá giờ công chỉ có trong hồ sơ nhân sự
+  /// (GET /api/employees/:employeeId), token user không có trường này.
+  double _hourlySalary = 0;
+  final NetworkInfo _networkInfo = NetworkInfo();
 
   UserModel get currentUser => (mounted ? UserScope.currentUser(context) : null) ?? widget.currentUser;
+
+  /// UUID hồ sơ nhân sự — work-service chỉ nhận giá trị này cho chấm công.
+  String get _employeeId => currentUser.employeeId ?? '';
 
   @override
   void initState() {
@@ -54,79 +74,211 @@ class _HomeScreenState extends State<HomeScreen> {
     _todayShifts = [];
     _fetchTodayShifts();
     _loadHomeTasks();
+    _fetchHardwareWifi();
+  }
+
+  Future<void> _fetchHardwareWifi() async {
+    final wifi = AttendanceWifi();
+    if (await wifi.isSimulatorTestMode) {
+      final network = await wifi.read();
+      if (mounted) {
+        setState(() {
+          _usingSimulatorWifi = true;
+          _hardwareBssid = network['bssid'];
+          _hardwareSsid = network['ssid'];
+        });
+      }
+      return;
+    }
+    try {
+      final bssid = await _networkInfo.getWifiBSSID();
+      final ssid = await _networkInfo.getWifiName();
+      if (mounted) {
+        setState(() {
+          _hardwareBssid = bssid;
+          _hardwareSsid = (ssid != null && ssid != '<unknown ssid>') ? ssid.replaceAll('"', '') : null;
+        });
+      }
+    } catch (_) {
+      // Defensive fallback if permission denied or running on simulator/emulator
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant HomeScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isVisible && !oldWidget.isVisible) _fetchTodayShifts();
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final branch = BranchScope.selectedBranch(context);
-    final key = branch?.code ?? '__all__';
+    final key = branch?.id ?? '__all__';
     if (_loadedWifiBranchKey != key) {
       _loadedWifiBranchKey = key;
-      _fetchWifiConfigs(branchCode: branch?.code);
+      _fetchWifiConfigs(branchId: branch?.id);
     }
-    if (_loadedTaskBranchKey != key) {
-      _loadedTaskBranchKey = key;
-      _loadHomeTasks(branchSlug: branch?.slug);
+    final userKey = currentUser.id.isNotEmpty ? currentUser.id : currentUser.email;
+    if (_loadedShiftUserKey != userKey) {
+      _loadedShiftUserKey = userKey;
+      _fetchTodayShifts(employeeId: currentUser.employeeId);
+      _refreshEmployeeProfileData();
     }
   }
 
-  Future<void> _fetchTodayShifts() async {
+  /// Avatar và đơn giá lương nằm ở organization-service chứ không có trong
+  /// /api/auth/me, nên phải đọc lại hồ sơ nhân sự theo employeeId. Lỗi đọc hồ sơ
+  /// không được làm hỏng màn Trang chủ.
+  Future<void> _refreshEmployeeProfileData() async {
+    final me = currentUser;
+    final employeeId = me.employeeId;
+    if (employeeId == null || employeeId.isEmpty) return;
+    Map<String, dynamic>? profile;
     try {
-      final shifts = await ShiftRepository().getShifts();
-      // Gán vô điều kiện kể cả rỗng để hiện empty-state, không giữ mock.
-      if (mounted) {
-        setState(() => _todayShifts = shifts);
-      }
+      profile = await EmployeeRepository().getEmployee(employeeId);
     } catch (_) {
-      // Chỉ dùng API thật: khi lỗi/offline giữ danh sách rỗng để hiện empty-state.
-      if (mounted) {
-        setState(() => _todayShifts = []);
-      }
+      return;
     }
+    if (!mounted) return;
+    final current = UserScope.currentUser(context);
+    if (current == null || current.id != me.id) return;
+    final salary = double.tryParse(profile?['salary']?.toString() ?? '') ?? 0;
+    final avatar = profile?['avatar']?.toString() ?? '';
+    if (avatar.isNotEmpty && avatar != current.avatarUrl) {
+      UserScope.setUser(context, current.copyWith(avatarUrl: avatar));
+    }
+    setState(() {
+      _hourlySalary = profile?['salaryType'] == 'hourly' ? salary : 0;
+    });
   }
 
-  Future<void> _fetchWifiConfigs({String? branchCode}) async {
+  Future<void> _fetchTodayShifts({String? employeeId}) async {
     try {
-      final configs = await _wifiRepo.getWifiConfigs(branch: branchCode ?? '');
-      // Gán vô điều kiện kể cả rỗng (fallback hiển thị '—'), không dùng mock.
-      if (mounted) {
-        setState(() => _wifiConfigs = configs);
+      final assignedShifts = await (widget.shiftRepository ?? ShiftRepository()).getShifts(
+        employeeId: employeeId ?? currentUser.employeeId,
+      );
+      final shifts = assignedShifts.where((shift) => !shift.isCancelled).toList();
+      final templateNames = <String, String>{};
+      try {
+        for (final t in await (widget.shiftRepository ?? ShiftRepository()).getTemplates()) {
+          final id = t['id']?.toString() ?? '';
+          final name = t['name']?.toString() ?? '';
+          if (id.isNotEmpty && name.isNotEmpty) templateNames[id] = name;
+        }
+      } catch (_) {
+        // Thiếu danh mục ca mẫu chỉ làm mất nhãn hiển thị, không được ẩn lịch.
       }
-    } catch (_) {
       if (mounted) {
-        setState(() => _wifiConfigs = []);
+        setState(() {
+          _todayShifts = shifts;
+          _templateNames = templateNames;
+          final active = shifts.where((s) => s.employeeId == currentUser.employeeId &&
+              s.checkIn != null && s.checkOut == null && s.canCheckout).firstOrNull;
+          _checkedInShift = active == null ? null : ShiftDetail(
+            id: active.id,
+            shiftName: templateNames[active.templateId] ?? active.templateId,
+            startTime: active.scheduledStart,
+            endTime: active.scheduledEnd,
+            hours: null,
+            branch: BranchScope.label(context),
+            branchId: active.branchId ?? '',
+            role: '',
+            status: 'active',
+            attendanceState: active.attendanceState,
+            canCheckout: active.canCheckout,
+          );
+          _checkedInTime = parseVnDate(active?.checkIn);
+          _shiftsError = null;
+        });
+        ShiftReminders.reschedule(
+          employeeId: currentUser.employeeId,
+          shifts: shifts,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _todayShifts = [];
+          _shiftsError = e is ApiException ? e.message : 'Không kết nối được máy chủ';
+        });
       }
     }
   }
 
-  Future<void> _loadHomeTasks({String? branchSlug}) async {
+  Future<void> _fetchWifiConfigs({String? branchId}) async {
     try {
-      final tasks = await _taskRepo.getTasks(branchSlug: branchSlug);
-      // Gán vô điều kiện kể cả rỗng để hiện empty-state, không dùng mock.
+      final configs = await _wifiRepo.getWifiConfigs(branchId: branchId ?? '');
       if (mounted) {
-        setState(() => _homeTasks = tasks);
+        setState(() {
+          _wifiConfigs = configs;
+          _wifiError = null;
+        });
       }
-    } catch (_) {
-      // Lỗi thì list rỗng + empty-state, không dùng mock.
+    } catch (e) {
       if (mounted) {
-        setState(() => _homeTasks = []);
+        setState(() {
+          _wifiConfigs = [];
+          _wifiError = e is ApiException ? e.message : 'Không kết nối được máy chủ';
+        });
       }
     }
   }
 
-  /// SSID Wi-Fi chấm công lấy từ API wifi-configs theo chi nhánh, fallback '—'.
+  Future<void> _loadHomeTasks() async {
+    try {
+      // Gọi giống hệt màn Nhiệm vụ: backend tự giới hạn nhân viên chỉ thấy việc
+      // của mình (scopeTaskQuery). Lọc thêm assignedTo ở đây từng gây lệch vì
+      // assignedTo lưu id hồ sơ nhân sự, không trùng id đăng nhập.
+      final tasks = await _taskRepo.getTasks();
+      if (mounted) {
+        setState(() {
+          _homeTasks = tasks;
+          _tasksError = null;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _homeTasks = [];
+          _tasksError = e is ApiException ? e.message : 'Không kết nối được máy chủ';
+        });
+      }
+    }
+  }
+
+  Future<void> _refreshHome() async {
+    final branchId = BranchScope.selectedBranch(context)?.id;
+    await Future.wait([
+      _fetchTodayShifts(),
+      _loadHomeTasks(),
+      _fetchWifiConfigs(branchId: branchId),
+      _fetchHardwareWifi(),
+      _refreshEmployeeProfileData(),
+    ]);
+  }
+
+  /// SSID Wi-Fi chấm công lấy từ phần cứng hoặc API wifi-configs theo chi nhánh, fallback '—'.
   String _wifiSsidOrDash() {
+    if (_hardwareSsid != null && _hardwareSsid!.isNotEmpty) {
+      return _hardwareSsid!;
+    }
     if (_wifiConfigs.isNotEmpty && _wifiConfigs.first.ssid.isNotEmpty) {
       return _wifiConfigs.first.ssid;
     }
     return '—';
   }
 
-  /// Nhãn BSSID từ config Wi-Fi thực tế, fallback '—' nếu không có.
+  /// Nhãn BSSID từ phần cứng thiết bị hoặc config Wi-Fi.
   String _wifiBssidLabel() {
+    if (_hardwareBssid != null && _hardwareBssid!.isNotEmpty) {
+      return 'BSSID: $_hardwareBssid (đã nhận diện)';
+    }
+    if (_wifiError != null) {
+      return 'Không tải được cấu hình Wi-Fi: $_wifiError';
+    }
     if (_wifiConfigs.isNotEmpty && _wifiConfigs.first.bssid.isNotEmpty) {
-      return 'BSSID: ${_wifiConfigs.first.bssid} (Hợp lệ)';
+      return 'BSSID: ${_wifiConfigs.first.bssid} (chưa xác minh)';
     }
     return 'BSSID: —';
   }
@@ -150,79 +302,83 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _buildHeader(context),
-              const SizedBox(height: 20),
-              _buildCheckInOutButton(context),
-              const SizedBox(height: 24),
+        child: RefreshIndicator(
+          onRefresh: _refreshHome,
+          child: SingleChildScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _buildHeader(context),
+                const SizedBox(height: 20),
+                _buildCheckInOutButton(context),
+                const SizedBox(height: 24),
 
-                  // Lưới tác vụ nhanh 2x2 chuẩn HRM (Lịch làm việc, Đăng ký nghỉ, Kỳ lương, Bảng tin)
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _buildQuickActionCard(
-                          title: 'Lịch làm việc',
-                          subtitle: 'Xem ca & phân công',
-                          icon: Icons.calendar_month_rounded,
-                          color: const Color(0xFF2563EB),
-                          onTap: () {
-                            Navigator.push(context, MaterialPageRoute(builder: (context) => const ScheduleScreen()));
-                          },
-                        ),
+                // Lưới tác vụ nhanh 2x2 chuẩn HRM (Lịch làm việc, Đăng ký nghỉ, Kỳ lương, Bảng tin)
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildQuickActionCard(
+                        title: 'Lịch làm việc',
+                        subtitle: 'Xem ca & phân công',
+                        icon: Icons.calendar_month_rounded,
+                        color: AppColors.infoBlue,
+                        onTap: () {
+                          context.push('/schedule');
+                        },
                       ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: _buildQuickActionCard(
-                          title: 'Đăng ký nghỉ',
-                          subtitle: 'Nghỉ ngày/ Nghỉ ca',
-                          icon: Icons.beach_access_rounded,
-                          color: const Color(0xFFF59E0B),
-                          onTap: () {
-                            Navigator.push(context, MaterialPageRoute(builder: (_) => const LeaveRequestScreen()));
-                          },
-                        ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: _buildQuickActionCard(
+                        title: 'Đăng ký nghỉ',
+                        subtitle: 'Nghỉ ngày/ Nghỉ ca',
+                        icon: Icons.beach_access_rounded,
+                        color: AppColors.warningAmber,
+                        onTap: () {
+                          context.push('/leave');
+                        },
                       ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _buildQuickActionCard(
-                          title: 'Kỳ lương',
-                          subtitle: 'Tạm tính thu nhập',
-                          icon: Icons.payments_rounded,
-                          color: const Color(0xFF10B981),
-                          onTap: () {
-                            Navigator.push(context, MaterialPageRoute(builder: (_) => const SalaryScreen()));
-                          },
-                        ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildQuickActionCard(
+                        title: 'Kỳ lương',
+                        subtitle: 'Tạm tính thu nhập',
+                        icon: Icons.payments_rounded,
+                        color: AppColors.successGreen,
+                        onTap: () {
+                          context.push('/salary');
+                        },
                       ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: _buildQuickActionCard(
-                          title: 'Đăng ký ca làm',
-                          subtitle: 'Chọn ca tuần tới',
-                          icon: Icons.event_available_rounded,
-                          color: const Color(0xFF0EA5E9),
-                          onTap: () {
-                            Navigator.push(context, MaterialPageRoute(builder: (_) => const ScheduleRegistrationScreen()));
-                          },
-                        ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: _buildQuickActionCard(
+                        title: 'Đăng ký ca làm',
+                        subtitle: 'Chọn ca tuần tới',
+                        icon: Icons.event_available_rounded,
+                        color: AppColors.info,
+                        onTap: () {
+                          context.push('/schedule/registration');
+                        },
                       ),
-                    ],
-                  ),
-                  const SizedBox(height: 20),
-                  _buildTodoSection(context),
-                  const SizedBox(height: 20),
-                ],
-              ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 20),
+                _buildTodoSection(context),
+                const SizedBox(height: 20),
+              ],
             ),
           ),
+        ),
+      ),
     );
   }
 
@@ -231,6 +387,42 @@ class _HomeScreenState extends State<HomeScreen> {
     if (hour >= 5 && hour < 12) return 'Chào buổi sáng 👋';
     if (hour >= 12 && hour < 18) return 'Chào buổi chiều 👋';
     return 'Chào buổi tối 👋';
+  }
+
+  /// Ảnh đại diện lấy từ `UserScope` (do _refreshEmployeeProfileData đồng bộ về
+  /// từ hồ sơ nhân sự). Khi ảnh đang tải hoặc lỗi thì hiện icon vai trò bên dưới,
+  /// không giữ trạng thái lỗi vĩnh viễn.
+  Widget _buildAvatar() {
+    final fallback = ColoredBox(
+      color: AppColors.primary.withValues(alpha: 0.12),
+      child: Center(
+        child: Icon(
+          currentUser.canManage ? Icons.admin_panel_settings_outlined : Icons.person_outline_rounded,
+          color: AppColors.primary,
+          size: 28,
+        ),
+      ),
+    );
+    final provider = parseImageProvider(currentUser.avatarUrl);
+    return ClipOval(
+      child: SizedBox(
+        width: 52,
+        height: 52,
+        child: provider == null
+            ? fallback
+            : Stack(
+                fit: StackFit.expand,
+                children: [
+                  fallback,
+                  Image(
+                    image: provider,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                  ),
+                ],
+              ),
+      ),
+    );
   }
 
   Widget _buildHeader(BuildContext context) {
@@ -243,20 +435,7 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       child: Row(
         children: [
-          Container(
-            width: 52,
-            height: 52,
-            decoration: BoxDecoration(
-              color: AppColors.primary.withValues(alpha: 0.12),
-              shape: BoxShape.circle,
-            ),
-            alignment: Alignment.center,
-            child: Icon(
-              currentUser.canManage ? Icons.admin_panel_settings_outlined : Icons.person_outline_rounded,
-              color: AppColors.primary,
-              size: 28,
-            ),
-          ),
+          _buildAvatar(),
           const SizedBox(width: 14),
           Expanded(
             child: Column(
@@ -367,11 +546,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
     // Khi đã chấm công vào: chuyển nút sang màu vàng/amber nổi bật; khi chưa: màu đỏ
     final List<Color> gradientColors = isCheckedIn
-        ? const [Color(0xFFF59E0B), Color(0xFFD97706)]
+        ? const [AppColors.warningAmber, AppColors.warningDark]
         : const [AppColors.primary, AppColors.primaryDark];
 
     final Color shadowColor = isCheckedIn
-        ? const Color(0xFFD97706).withValues(alpha: 0.45)
+        ? AppColors.warningDark.withValues(alpha: 0.45)
         : AppColors.primary.withValues(alpha: 0.4);
 
     final String titleText = isCheckedIn ? 'Chấm công ra ca' : 'Chấm công vào ca';
@@ -382,7 +561,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
     final IconData mainIcon = isCheckedIn ? Icons.timer_outlined : Icons.touch_app_rounded;
 
-    return Container(
+    final attendanceControl = Container(
       width: double.infinity,
       height: 104,
       decoration: BoxDecoration(
@@ -472,6 +651,21 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       ),
     );
+    return Column(children: [
+      if (_usingSimulatorWifi) const Padding(
+        padding: EdgeInsets.only(bottom: 8),
+        child: Text('Wi-Fi mô phỏng — chỉ dùng kiểm thử trên Simulator', style: TextStyle(color: AppColors.warningDark, fontSize: 12)),
+      ),
+      attendanceControl,
+      if (_checkedInShift != null && _employeeId.isNotEmpty)
+        DoubleAttendanceButton(
+          key: ValueKey('$_employeeId:${_checkedInShift!.id}'),
+          employeeId: _employeeId,
+          currentShiftId: _checkedInShift!.id,
+          shiftRepository: widget.shiftRepository,
+          onChanged: _fetchTodayShifts,
+        ),
+    ]);
   }
 
   Color _getShiftStatusColor(String status) => ScheduleService.getStatusColor(status);
@@ -489,6 +683,7 @@ class _HomeScreenState extends State<HomeScreen> {
       apiShifts: _todayShifts,
       user: currentUser,
       branchName: branch?.name,
+      templateNames: _templateNames,
       activeCheckedInShift: _checkedInShift,
     );
 
@@ -591,31 +786,34 @@ class _HomeScreenState extends State<HomeScreen> {
                           Container(
                             padding: const EdgeInsets.all(14),
                             decoration: BoxDecoration(
-                              color: const Color(0xFFFEF3C7),
+                              color: AppColors.warningBg,
                               borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: const Color(0xFFFCD34D)),
+                              border: Border.all(color: AppColors.warningBorder),
                             ),
-                            child: const Row(
+                            child: Row(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Icon(Icons.event_busy_rounded, color: Color(0xFFD97706), size: 24),
-                                SizedBox(width: 10),
+                                const Icon(Icons.event_busy_rounded, color: AppColors.warningDark, size: 24),
+                                const SizedBox(width: 10),
                                 Expanded(
                                   child: Column(
                                     crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
                                       Text(
-                                        'Không có ca làm việc hôm nay',
-                                        style: TextStyle(
+                                        _shiftsError != null
+                                            ? 'Không tải được lịch ca hôm nay'
+                                            : 'Không có ca làm việc hôm nay',
+                                        style: const TextStyle(
                                           fontWeight: FontWeight.bold,
                                           fontSize: 13.5,
-                                          color: Color(0xFF92400E),
+                                          color: AppColors.warningText,
                                         ),
                                       ),
-                                      SizedBox(height: 3),
+                                      const SizedBox(height: 3),
                                       Text(
-                                        'Bạn chưa được xếp vào ca nào trong ngày hôm nay. Vui lòng liên hệ Quản lý nếu cần bổ sung ca.',
-                                        style: TextStyle(fontSize: 12, color: Color(0xFF92400E)),
+                                        _shiftsError ??
+                                            'Bạn chưa được xếp vào ca nào trong ngày hôm nay. Vui lòng liên hệ Quản lý nếu cần bổ sung ca.',
+                                        style: const TextStyle(fontSize: 12, color: AppColors.warningText),
                                       ),
                                     ],
                                   ),
@@ -641,7 +839,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               const SizedBox(height: 4),
                               Text(
                                 wifiBssidLabel,
-                                style: const TextStyle(color: AppColors.success, fontSize: 12),
+                                style: const TextStyle(color: AppColors.textSecondary, fontSize: 12),
                               ),
                             ],
                           ),
@@ -658,11 +856,9 @@ class _HomeScreenState extends State<HomeScreen> {
                           final targetShift = selectedShift!;
                           final now = DateTime.now();
                           try {
-                            await AttendanceRepository().checkIn(
-                              employeeId: currentUser.id,
-                              shiftId: targetShift.id.isNotEmpty ? targetShift.id : targetShift.shiftName,
-                              wifiSsid: wifiSsid,
-                              checkinTime: '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}',
+                            await AttendanceRepository().checkInWithDeviceWifi(
+                              employeeId: _employeeId,
+                              shiftId: targetShift.id,
                             );
                             if (!context.mounted) return;
                             Navigator.pop(context);
@@ -670,6 +866,8 @@ class _HomeScreenState extends State<HomeScreen> {
                               _checkedInShift = targetShift;
                               _checkedInTime = now;
                             });
+                            await _fetchTodayShifts();
+                            if (!context.mounted) return;
                             ScaffoldMessenger.of(context).showSnackBar(
                               SnackBar(
                                 backgroundColor: AppColors.success,
@@ -680,8 +878,8 @@ class _HomeScreenState extends State<HomeScreen> {
                             if (!context.mounted) return;
                             ScaffoldMessenger.of(context).showSnackBar(
                               SnackBar(
-                                backgroundColor: const Color(0xFFDC2626),
-                                content: Text('❌ Chấm công thất bại: $e'),
+                                backgroundColor: AppColors.error,
+                                content: Text(e is ApiException ? e.message : 'Chấm công thất bại. Vui lòng thử lại.'),
                               ),
                             );
                           }
@@ -726,8 +924,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
     final user = widget.currentUser;
     final bool isHourly = user.isHourlySalary;
-    final double hoursWorked = shift.hours > 0 ? shift.hours : 5.0;
-    final int earnedMoney = (hoursWorked * user.hourlySalary).toInt();
+    final double? hoursWorked = shift.hours;
+    // Chỉ tạm tính khi có giờ ca và đơn giá thật; không bịa số giờ mặc định.
+    final int? earnedMoney = (hoursWorked != null && _hourlySalary > 0)
+        ? (hoursWorked * _hourlySalary).toInt()
+        : null;
 
     showModalBottomSheet(
       context: context,
@@ -776,9 +977,9 @@ class _HomeScreenState extends State<HomeScreen> {
                       Container(
                         padding: const EdgeInsets.all(16),
                         decoration: BoxDecoration(
-                          color: const Color(0xFFFEF3C7),
+                          color: AppColors.warningBg,
                           borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: const Color(0xFFF59E0B)),
+                          border: Border.all(color: AppColors.warningAmber),
                         ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -791,14 +992,14 @@ class _HomeScreenState extends State<HomeScreen> {
                                     style: const TextStyle(
                                       fontSize: 15,
                                       fontWeight: FontWeight.bold,
-                                      color: Color(0xFF92400E),
+                                      color: AppColors.warningText,
                                     ),
                                   ),
                                 ),
                                 Container(
                                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                                   decoration: BoxDecoration(
-                                    color: const Color(0xFFD97706),
+                                    color: AppColors.warningDark,
                                     borderRadius: BorderRadius.circular(6),
                                   ),
                                   child: const Text(
@@ -815,7 +1016,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             const SizedBox(height: 8),
                             Text(
                               '• Vai trò: ${shift.role}\n• Chi nhánh: ${shift.branch}\n• Đã chấm công vào lúc: $checkInTimeStr',
-                              style: const TextStyle(fontSize: 12.5, color: Color(0xFF78350F), height: 1.4),
+                              style: const TextStyle(fontSize: 12.5, color: AppColors.warningText, height: 1.4),
                             ),
                           ],
                         ),
@@ -838,7 +1039,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             const SizedBox(height: 4),
                             Text(
                               wifiBssidLabel,
-                              style: const TextStyle(color: AppColors.success, fontSize: 12),
+                              style: const TextStyle(color: AppColors.textSecondary, fontSize: 12),
                             ),
                           ],
                         ),
@@ -847,7 +1048,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       Container(
                         padding: const EdgeInsets.all(14),
                         decoration: BoxDecoration(
-                          color: isHourly ? const Color(0xFFF0FDF4) : const Color(0xFFF8FAFC),
+                          color: isHourly ? AppColors.successBg : AppColors.surfaceSubtle,
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(
                             color: isHourly ? Colors.green.shade300 : Colors.blueGrey.shade200,
@@ -881,18 +1082,18 @@ class _HomeScreenState extends State<HomeScreen> {
                                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                 children: [
                                   Text(
-                                    'Tiền công ca (${hoursWorked}h × ${_formatCurrency(user.hourlySalary)} ₫/h):',
+                                    'Tiền công ca (${hoursWorked ?? '—'}h × ${_hourlySalary > 0 ? _formatCurrency(_hourlySalary) : '—'} ₫/h):',
                                     style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
                                   ),
                                   Text(
-                                    '+${_formatCurrency(earnedMoney)} ₫',
+                                    earnedMoney != null ? '+${_formatCurrency(earnedMoney)} ₫' : '—',
                                     style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: AppColors.success),
                                   ),
                                 ],
                               ),
                               const SizedBox(height: 4),
                               const Text(
-                                '💡 Được tự động cộng dồn vào bảng công ngay khi hoàn thành ra ca.',
+                                '💡 Số tiền tạm tính từ giờ ca và đơn giá của bạn; công thực tế do hệ thống chấm công ghi nhận.',
                                 style: TextStyle(fontSize: 11, color: AppColors.textSecondary, fontStyle: FontStyle.italic),
                               ),
                             ] else ...[
@@ -900,12 +1101,13 @@ class _HomeScreenState extends State<HomeScreen> {
                                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                 children: [
                                   Text('Khấu trừ phạt ca:', style: TextStyle(fontSize: 12, color: AppColors.textSecondary)),
-                                  Text('0 ₫ (Không bị phạt)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppColors.success)),
+                                  // Phạt chỉ tính lúc chốt ra (cần checkOut) nên màn xác nhận chưa có số tiền.
+                                  Text('—', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppColors.textPrimary)),
                                 ],
                               ),
                               const SizedBox(height: 4),
                               const Text(
-                                '💡 Nhân viên hưởng lương cơ bản tháng. Ca làm việc không cộng/trừ giờ, chỉ hiển thị số tiền trừ khi có vi phạm phạt.',
+                                '💡 Lương cố định tháng: mỗi ca hoàn thành tính 1 công = lương tháng chia số công chuẩn. Vào muộn hoặc ra sớm bị trừ theo phần trăm cấu hình chi nhánh, chỉ có số tiền sau khi chốt ra.',
                                 style: TextStyle(fontSize: 11, color: AppColors.textSecondary, fontStyle: FontStyle.italic),
                               ),
                             ],
@@ -920,13 +1122,10 @@ class _HomeScreenState extends State<HomeScreen> {
               const SizedBox(height: 16),
               ElevatedButton(
                 onPressed: () async {
-                  final shiftOut = _checkedInShift;
-                  final now = DateTime.now();
                   try {
-                    await AttendanceRepository().checkOut(
-                      employeeId: currentUser.id,
-                      shiftId: shiftOut != null && shiftOut.id.isNotEmpty ? shiftOut.id : shiftOut?.shiftName,
-                      checkoutTime: '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}',
+                    await AttendanceRepository().checkOutWithDeviceWifi(
+                      employeeId: _employeeId,
+                      shiftId: shift.id,
                     );
                     if (!context.mounted) return;
                     Navigator.pop(context);
@@ -934,26 +1133,27 @@ class _HomeScreenState extends State<HomeScreen> {
                       _checkedInShift = null;
                       _checkedInTime = null;
                     });
+                    await _fetchTodayShifts();
+                    if (!context.mounted) return;
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
                         backgroundColor: AppColors.success,
-                        content: Text(isHourly
-                            ? '✅ Chấm công ra ca ${shiftOut?.shiftName ?? ''} thành công! Đã cộng công: +${_formatCurrency(earnedMoney)} ₫ (${hoursWorked}h)'
-                            : '✅ Chấm công ra ca ${shiftOut?.shiftName ?? ''} thành công! (Lương tháng cố định)'),
+                        // API checkout không trả số tiền được cộng nên không khẳng định đã cộng công.
+                        content: Text('✅ Chấm công ra ca ${shift.shiftName} thành công!'),
                       ),
                     );
                   } catch (e) {
                     if (!context.mounted) return;
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
-                        backgroundColor: const Color(0xFFDC2626),
-                        content: Text('❌ Chấm công ra ca thất bại: $e'),
+                        backgroundColor: AppColors.error,
+                        content: Text(e is ApiException ? e.message : 'Chấm công ra ca thất bại. Vui lòng thử lại.'),
                       ),
                     );
                   }
                 },
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFFD97706),
+                  backgroundColor: AppColors.warningDark,
                   foregroundColor: Colors.white,
                   padding: const EdgeInsets.symmetric(vertical: 14),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -997,12 +1197,12 @@ class _HomeScreenState extends State<HomeScreen> {
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                         decoration: BoxDecoration(
-                          color: const Color(0xFFDC2626).withValues(alpha: 0.12),
+                          color: AppColors.error.withValues(alpha: 0.12),
                           borderRadius: BorderRadius.circular(10),
                         ),
                         child: Text(
                           '${activeTasks.length}',
-                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFFDC2626)),
+                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: AppColors.error),
                         ),
                       ),
                     ],
@@ -1010,11 +1210,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 InkWell(
                   onTap: () async {
-                    await Navigator.push(
-                      context,
-                      MaterialPageRoute(builder: (_) => TaskListScreen(currentUser: currentUser)),
-                    );
-                    setState(() {});
+                    await context.push('/tasks', extra: currentUser);
+                    if (mounted) _loadHomeTasks();
                   },
                   borderRadius: BorderRadius.circular(8),
                   child: const Row(
@@ -1043,9 +1240,15 @@ class _HomeScreenState extends State<HomeScreen> {
                     child: Icon(Icons.checklist_rounded, size: 30, color: AppColors.primary.withValues(alpha: 0.7)),
                   ),
                   const SizedBox(height: 10),
-                  const Text('Không có công việc tồn đọng', style: TextStyle(color: AppColors.textSecondary, fontSize: 13, fontWeight: FontWeight.w600)),
+                  Text(
+                    _tasksError != null ? 'Không tải được danh sách công việc' : 'Không có công việc tồn đọng',
+                    style: const TextStyle(color: AppColors.textSecondary, fontSize: 13, fontWeight: FontWeight.w600),
+                  ),
                   const SizedBox(height: 4),
-                  const Text('Bạn đã hoàn thành tất cả nhiệm vụ được giao!', style: TextStyle(color: AppColors.textSecondary, fontSize: 12)),
+                  Text(
+                    _tasksError ?? 'Bạn đã hoàn thành tất cả nhiệm vụ được giao!',
+                    style: const TextStyle(color: AppColors.textSecondary, fontSize: 12),
+                  ),
                 ],
               ),
             )
@@ -1059,14 +1262,15 @@ class _HomeScreenState extends State<HomeScreen> {
               itemBuilder: (ctx, index) {
                 final task = displayTasks[index];
                 final isOverdue = task.computedStatus == TaskStatus.overdue;
+                final due = task.dueDate;
+                final dueLabel = due == null
+                    ? '—'
+                    : '${due.hour.toString().padLeft(2, '0')}:${due.minute.toString().padLeft(2, '0')}';
 
                 return InkWell(
                   onTap: () async {
-                    await Navigator.push(
-                      context,
-                      MaterialPageRoute(builder: (_) => TaskListScreen(currentUser: currentUser)),
-                    );
-                    setState(() {});
+                    await context.push('/tasks', extra: currentUser);
+                    if (mounted) _loadHomeTasks();
                   },
                   borderRadius: BorderRadius.circular(8),
                   child: Padding(
@@ -1080,15 +1284,12 @@ class _HomeScreenState extends State<HomeScreen> {
                               ScaffoldMessenger.of(context).showSnackBar(
                                 const SnackBar(
                                   content: Text('📸 Nhiệm vụ này bắt buộc chụp ảnh kết quả. Vui lòng chụp ảnh minh chứng!'),
-                                  backgroundColor: Color(0xFFDC2626),
+                                  backgroundColor: AppColors.error,
                                   duration: Duration(seconds: 2),
                                 ),
                               );
-                              await Navigator.push(
-                                context,
-                                MaterialPageRoute(builder: (_) => TaskListScreen(currentUser: currentUser)),
-                              );
-                              setState(() {});
+                              await context.push('/tasks', extra: currentUser);
+                              if (mounted) _loadHomeTasks();
                             } else {
                               try {
                                 await _taskRepo.updateTaskStatus(task.id, 'completed');
@@ -1108,7 +1309,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(
                                     content: Text('❌ Cập nhật công việc thất bại: $e'),
-                                    backgroundColor: const Color(0xFFDC2626),
+                                    backgroundColor: AppColors.error,
                                     duration: const Duration(seconds: 2),
                                   ),
                                 );
@@ -1122,13 +1323,13 @@ class _HomeScreenState extends State<HomeScreen> {
                             decoration: BoxDecoration(
                               borderRadius: BorderRadius.circular(6),
                               border: Border.all(
-                                color: task.requirePhoto ? const Color(0xFFDC2626) : Colors.grey.shade400,
+                                color: task.requirePhoto ? AppColors.error : Colors.grey.shade400,
                                 width: 1.6,
                               ),
                             ),
                             alignment: Alignment.center,
                             child: task.requirePhoto
-                                ? const Icon(Icons.camera_alt_outlined, size: 14, color: Color(0xFFDC2626))
+                                ? const Icon(Icons.camera_alt_outlined, size: 14, color: AppColors.error)
                                 : null,
                           ),
                         ),
@@ -1157,10 +1358,10 @@ class _HomeScreenState extends State<HomeScreen> {
                                     Container(
                                       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                                       decoration: BoxDecoration(
-                                        color: const Color(0xFFDC2626).withValues(alpha: 0.12),
+                                        color: AppColors.error.withValues(alpha: 0.12),
                                         borderRadius: BorderRadius.circular(4),
                                       ),
-                                      child: const Text('Quá giờ', style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold, color: Color(0xFFDC2626))),
+                                      child: const Text('Quá giờ', style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold, color: AppColors.error)),
                                     ),
                                 ],
                               ),
@@ -1171,8 +1372,8 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '${task.assignedByName} • Hạn: ${task.dueDate.hour.toString().padLeft(2, '0')}:${task.dueDate.minute.toString().padLeft(2, '0')}',
-                                style: TextStyle(fontSize: 11.5, color: isOverdue ? const Color(0xFFDC2626) : Colors.grey.shade600),
+                                '${task.assignedByName} • Hạn: $dueLabel',
+                                style: TextStyle(fontSize: 11.5, color: isOverdue ? AppColors.error : Colors.grey.shade600),
                               ),
                             ],
                           ),

@@ -14,12 +14,7 @@ class MainNavigationScreen extends StatefulWidget {
   const MainNavigationScreen({
     super.key,
     this.initialIndex = 0,
-    this.currentUser = const UserModel(
-      name: 'Nguyễn Thu Hà',
-      email: 'nhanvien@company.com',
-      role: 'staff',
-      roleTitle: 'Nhân viên',
-    ),
+    required this.currentUser,
   });
 
   @override
@@ -53,6 +48,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       HomeScreen(
         currentUser: widget.currentUser,
         onNavigateToTab: _setTabIndex,
+        isVisible: _currentIndex == 0,
       ),
       OperationsScreen(
         currentUser: widget.currentUser,
@@ -108,7 +104,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   icon: Badge.count(
                     count: unreadCount,
                     isLabelVisible: unreadCount > 0,
-                    backgroundColor: const Color(0xFFDC2626),
+                    backgroundColor: AppColors.error,
                     textColor: Colors.white,
                     textStyle: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold),
                     child: const Icon(Icons.notifications_none_rounded),
@@ -116,7 +112,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   activeIcon: Badge.count(
                     count: unreadCount,
                     isLabelVisible: unreadCount > 0,
-                    backgroundColor: const Color(0xFFDC2626),
+                    backgroundColor: AppColors.error,
                     textColor: Colors.white,
                     textStyle: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold),
                     child: const Icon(Icons.notifications_rounded),

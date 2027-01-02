@@ -1,26 +1,23 @@
 import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+import 'package:go_router/go_router.dart';
+import '../../core/config/permissions.dart';
 import '../../core/constants/colors.dart';
+import '../../core/models/branch.dart';
+import '../../core/network/api_client.dart';
 import '../../core/state/branch_scope.dart';
 import '../../core/state/user_scope.dart';
 import '../../core/models/user.dart';
-import 'info.dart';
+import '../../core/utils/image_helper.dart';
+import 'employee_repository.dart';
 import '../auth/auth_repository.dart';
-import '../auth/login.dart';
-import 'notif_settings.dart';
-import 'security.dart';
 
 class ProfileScreen extends StatefulWidget {
   final UserModel currentUser;
 
   const ProfileScreen({
     super.key,
-    this.currentUser = const UserModel(
-      name: 'Nguyễn Thu Hà',
-      email: 'nhanvien@company.com',
-      role: 'staff',
-      roleTitle: 'Nhân viên',
-    ),
+    required this.currentUser,
   });
 
   @override
@@ -28,30 +25,86 @@ class ProfileScreen extends StatefulWidget {
 }
 
 class _ProfileScreenState extends State<ProfileScreen> {
-  late final TextEditingController _nameController;
-  late final TextEditingController _phoneController;
+  String? _loadedUserId;
+
+  /// Ảnh đại diện và số điện thoại chỉ có trong hồ sơ nhân sự
+  /// (GET /api/employees/:employeeId), không nằm trong token user.
+  String? _avatarUrl;
+  String? _phone;
 
   @override
-  void initState() {
-    super.initState();
-    _nameController = TextEditingController(text: widget.currentUser.name);
-    _phoneController = TextEditingController(
-      text: widget.currentUser.phone.isNotEmpty ? widget.currentUser.phone : '—',
-    );
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final me = UserScope.currentUser(context) ?? widget.currentUser;
+    if (_loadedUserId != me.id && me.id.isNotEmpty) {
+      _loadedUserId = me.id;
+      _refreshProfile(me);
+    }
   }
 
-  @override
-  void dispose() {
-    _nameController.dispose();
-    _phoneController.dispose();
-    super.dispose();
+  Future<void> _refreshProfile(UserModel current) async {
+    final employeeId = current.employeeId;
+    if (employeeId == null || employeeId.isEmpty) return;
+    try {
+      final data = await EmployeeRepository().getEmployee(employeeId);
+      if (data == null || !mounted) return;
+      setState(() {
+        _avatarUrl = data['avatar']?.toString();
+        _phone = data['phone']?.toString();
+      });
+      UserScope.setUser(
+        context,
+        current.copyWith(
+          gender: data['gender']?.toString(),
+          birthDate: data['birthDate']?.toString(),
+          province: data['province']?.toString(),
+          ward: data['ward']?.toString(),
+          street: data['street']?.toString(),
+          cccd: data['cccd']?.toString(),
+          issueDate: data['issueDate']?.toString(),
+          issuePlace: data['issuePlace']?.toString(),
+          salaryType: data['salaryType']?.toString(),
+          cccdBackUrl: data['cccdBack']?.toString(),
+          bankName: data['bankName']?.toString(),
+          bankAccountNumber: data['bankAccountNumber']?.toString(),
+          bankAccountName: data['bankAccountName']?.toString(),
+        ),
+      );
+    } catch (e) {
+      // Lỗi tải hồ sơ: giữ dữ liệu cache trên màn, không báo là "không có hồ sơ".
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: AppColors.error,
+            content: Text(e is ApiException ? e.message : 'Không tải được hồ sơ nhân sự'),
+          ),
+        );
+      }
+    }
   }
-
 
   @override
   Widget build(BuildContext context) {
-    final bool canManage = widget.currentUser.canManage;
-    final String roleBadge = widget.currentUser.roleTitle;
+    // Đọc từ UserScope để tên/SĐT/ảnh cập nhật ngay sau khi lưu hồ sơ.
+    final me = UserScope.currentUser(context) ?? widget.currentUser;
+    final bool canManage = me.canManage;
+    final String roleBadge = kRoleLabels[roleOf(me)] ?? 'Nhân viên';
+    final avatarProvider = parseImageProvider(_avatarUrl);
+
+    // Chi nhánh của CHÍNH tài khoản (không phụ thuộc scope đang xem).
+    // Luật 12/11: tài khoản bị ghim (manager/staff) chỉ hiện tên chi nhánh ở
+    // đúng 1 chỗ duy nhất là tab "Cá nhân"; admin không bị ghim => hiện scope
+    // đang xem ("Tất cả chi nhánh" hoặc chi nhánh đã chọn trên AppBar).
+    // pinnedBranch là UUID chi nhánh (branchId); nếu branchById không phân giải
+    // được (cache chưa nạp) thì hiện mã viết hoa — tuyệt đối không bịa tên.
+    final String pinnedBranch = me.assignedBranchId?.trim() ?? '';
+    String branchLabel = BranchScope.label(context);
+    if (!me.isAdmin && pinnedBranch.isNotEmpty) {
+      final lower = pinnedBranch.toLowerCase();
+      final bool resolved = branches.any((b) =>
+          b.id == pinnedBranch || b.code.toLowerCase() == lower);
+      branchLabel = resolved ? branchById(pinnedBranch).name : pinnedBranch.toUpperCase();
+    }
 
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -61,131 +114,113 @@ class _ProfileScreenState extends State<ProfileScreen> {
         centerTitle: true,
         elevation: 0,
       ),
-      body: ListView(
-        padding: const EdgeInsets.all(16.0),
-        children: [
-          // Header Profile
-          InkWell(
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => PersonalInfoScreen(
-                  name: _nameController.text,
-                  email: widget.currentUser.email,
-                  phone: _phoneController.text,
-                  isManager: canManage,
-                  user: widget.currentUser,
+      body: RefreshIndicator(
+        onRefresh: () => _refreshProfile(me),
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.all(16.0),
+          children: [
+            // Header Profile
+            InkWell(
+              onTap: () => context.push('/profile/info', extra: {
+                'name': me.name,
+                'email': me.email,
+                'phone': _phone ?? '',
+                'isManager': canManage,
+                'user': me,
+              }),
+              borderRadius: BorderRadius.circular(16),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: Colors.grey.shade200),
+                ),
+                child: Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 26,
+                      backgroundColor: AppColors.primary.withValues(alpha: 0.12),
+                      backgroundImage: avatarProvider,
+                      child: avatarProvider == null
+                          ? FaIcon(canManage ? FontAwesomeIcons.userShield : FontAwesomeIcons.person, size: 28, color: AppColors.primary)
+                          : null,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text(me.name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppColors.textPrimary)),
+                        const SizedBox(height: 2),
+                        // Dòng phụ: chức danh + chi nhánh (thay cho email, ẩn ở đây
+                        // để thẻ chỉ còn 2 hàng đều nhau; email xem trong hồ sơ cá nhân).
+                        Text('$roleBadge • $branchLabel',
+                            style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis),
+                      ]),
+                    ),
+                    const FaIcon(FontAwesomeIcons.chevronRight, size: 20, color: AppColors.textSecondary),
+                  ],
                 ),
               ),
             ),
-            borderRadius: BorderRadius.circular(16),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: Colors.grey.shade200),
-              ),
-              child: Row(
-                children: [
-                  CircleAvatar(
-                    radius: 26,
-                    backgroundColor: AppColors.primary.withValues(alpha: 0.12),
-                    child: FaIcon(canManage ? FontAwesomeIcons.userShield : FontAwesomeIcons.person, size: 28, color: AppColors.primary),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Text(_nameController.text, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppColors.textPrimary)),
-                      const SizedBox(height: 2),
-                      Text('$roleBadge • ${widget.currentUser.email}', style: const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
-                      const SizedBox(height: 4),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: canManage ? AppColors.primary.withValues(alpha: 0.10) : Colors.blue.withValues(alpha: 0.10),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Text(BranchScope.label(context), style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: canManage ? AppColors.primary : Colors.blue.shade700)),
-                      ),
-                    ]),
-                  ),
-                  const FaIcon(FontAwesomeIcons.chevronRight, size: 20, color: AppColors.textSecondary),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
+            const SizedBox(height: 16),
 
-          const SizedBox(height: 8),
+            const SizedBox(height: 8),
 
-          // Action list — học từ ảnh HRM nhưng diễn giải lại bằng style F&B (icon + title + subtitle + chevron)
-          Material(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(16),
-            clipBehavior: Clip.antiAlias,
-            child: Container(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: Colors.grey.shade200),
-              ),
-              child: Column(
-                children: [
-                  _buildProfileMenuItem(icon: FontAwesomeIcons.shieldHalved, title: 'Bảo mật', subtitle: 'Danh sách thiết bị đăng nhập, đổi mật khẩu', onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SecurityScreen()))),
-                  const Divider(height: 1),
-                  _buildProfileMenuItem(icon: FontAwesomeIcons.bell, title: 'Cài đặt thông báo', subtitle: 'Tắt/bật các thông báo cần thiết', onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const NotificationSettingsScreen()))),
-                  const Divider(height: 1),
-                  InkWell(
-                    onTap: () async {
-                      await AuthRepository().logout();
-                      if (!context.mounted) return;
-                      UserScope.setUser(context, null);
-                      Navigator.of(context).pushReplacement(
-                        MaterialPageRoute(builder: (context) => const LoginScreen()),
-                      );
-                    },
-                    child: const Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-                      child: Row(
-                        children: [
-                          FaIcon(FontAwesomeIcons.rightFromBracket, color: Colors.red),
-                          SizedBox(width: 14),
-                          Expanded(
-                            child: Text(
-                              'Đăng xuất',
-                              style: TextStyle(color: Colors.red, fontWeight: FontWeight.bold, fontSize: 14),
+            // Action list — học từ ảnh HRM nhưng diễn giải lại bằng style F&B (icon + title + subtitle + chevron)
+            Material(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(16),
+              clipBehavior: Clip.antiAlias,
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: Colors.grey.shade200),
+                ),
+                child: Column(
+                  children: [
+                    _buildProfileMenuItem(icon: FontAwesomeIcons.shieldHalved, title: 'Bảo mật', subtitle: 'Danh sách thiết bị đăng nhập, đổi mật khẩu', onTap: () => context.push('/profile/security')),
+                    const Divider(height: 1),
+                    _buildProfileMenuItem(icon: FontAwesomeIcons.bell, title: 'Cài đặt thông báo', subtitle: 'Tắt/bật các thông báo cần thiết', onTap: () => context.push('/profile/notifications')),
+                    const Divider(height: 1),
+                    InkWell(
+                      onTap: () async {
+                        await AuthRepository().logout();
+                        if (!context.mounted) return;
+                        UserScope.setUser(context, null);
+                        context.go('/login');
+                      },
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                        child: Row(
+                          children: [
+                            FaIcon(FontAwesomeIcons.rightFromBracket, color: Colors.red),
+                            SizedBox(width: 14),
+                            Expanded(
+                              child: Text(
+                                'Đăng xuất',
+                                style: TextStyle(color: Colors.red, fontWeight: FontWeight.bold, fontSize: 14),
+                              ),
                             ),
-                          ),
-                          FaIcon(FontAwesomeIcons.chevronRight, size: 20, color: AppColors.textSecondary),
-                        ],
+                            FaIcon(FontAwesomeIcons.chevronRight, size: 20, color: AppColors.textSecondary),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-          ),
-          const SizedBox(height: 16),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text('HRM System v1.0.0', style: TextStyle(fontSize: 12, color: AppColors.textSecondary, fontWeight: FontWeight.w600)),
-                Text('Hệ thống Quản lý Nhân sự nội bộ', style: TextStyle(fontSize: 11, color: AppColors.textSecondary)),
-              ]),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(8), border: Border.all(color: Colors.grey.shade300)),
-                child: Row(children: [
-                  const FaIcon(FontAwesomeIcons.chevronDown, size: 16, color: AppColors.textSecondary),
-                  const SizedBox(width: 6),
-                  Container(width: 22, height: 14, decoration: BoxDecoration(color: Colors.red, borderRadius: BorderRadius.circular(2)), child: const Center(child: Text('★', style: TextStyle(color: Colors.yellow, fontSize: 10)))),
-                ]),
-              ),
-            ],
-          ),
-          const SizedBox(height: 30),
-        ],
+            const SizedBox(height: 16),
+            const Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('HRM System v1.0.0', style: TextStyle(fontSize: 12, color: AppColors.textSecondary, fontWeight: FontWeight.w600)),
+              Text('Hệ thống Quản lý Nhân sự nội bộ', style: TextStyle(fontSize: 11, color: AppColors.textSecondary)),
+            ]),
+            const SizedBox(height: 30),
+          ],
+        ),
       ),
     );
   }

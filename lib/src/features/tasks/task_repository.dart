@@ -1,11 +1,12 @@
 import '../../core/network/api_client.dart';
+import '../../core/utils/date_format.dart';
 import 'task_service.dart';
 
 class ApiTaskModel {
   final String id;
   final String title;
   final String? description;
-  final String? branchSlug;
+  final String? branchId;
   final String? status;
   final String? priority;
   final String? dueDate;
@@ -13,12 +14,20 @@ class ApiTaskModel {
   final String? createdAt;
   final String? proofUrl;
   final bool requirePhoto;
+  final String? sourceType;
+  final String? assignedByName;
+  final String? shiftName;
+  final String? assignedToEmail;
+  final String? assignedToName;
+  final String? completedAt;
+  final String? templateId;
+  final String? workDate;
 
   const ApiTaskModel({
     required this.id,
     required this.title,
     this.description,
-    this.branchSlug,
+    this.branchId,
     this.status,
     this.priority,
     this.dueDate,
@@ -26,29 +35,41 @@ class ApiTaskModel {
     this.createdAt,
     this.proofUrl,
     this.requirePhoto = false,
+    this.sourceType,
+    this.assignedByName,
+    this.shiftName,
+    this.assignedToEmail,
+    this.assignedToName,
+    this.completedAt,
+    this.templateId,
+    this.workDate,
   });
 
   factory ApiTaskModel.fromJson(Map<String, dynamic> j) => ApiTaskModel(
         id: j['id']?.toString() ?? '',
         title: j['title']?.toString() ?? '',
         description: j['description']?.toString(),
-        branchSlug: j['branchSlug']?.toString(),
+        branchId: j['branchId']?.toString(),
         status: j['status']?.toString(),
         priority: j['priority']?.toString(),
         dueDate: j['dueDate']?.toString(),
-        assigneeId: j['assigneeId']?.toString(),
+        assigneeId: j['assignedTo']?.toString(),
         createdAt: j['createdAt']?.toString(),
-        proofUrl: j['proofUrl']?.toString() ?? j['proofPhotoUrl']?.toString(),
+        proofUrl: j['proofPhotoUrl']?.toString(),
         requirePhoto: j['requirePhoto'] == true,
+        sourceType: j['sourceType']?.toString(),
+        assignedByName: j['assignedByName']?.toString(),
+        shiftName: j['shiftName']?.toString(),
+        assignedToEmail: j['assignedToEmail']?.toString(),
+        assignedToName: j['assignedToName']?.toString(),
+        completedAt: j['completedAt']?.toString(),
+        templateId: j['templateId']?.toString(),
+        workDate: j['workDate']?.toString(),
       );
 
   TaskModel toTaskModel() {
-    final now = DateTime.now();
-    DateTime parsedDueDate = now.add(const Duration(hours: 4));
-    if (dueDate != null) {
-      final parsed = DateTime.tryParse(dueDate!);
-      if (parsed != null) parsedDueDate = parsed;
-    }
+    // dueDate có thể là DD/MM/YYYY HH:mm (mới) hoặc ISO (dữ liệu cũ).
+    final parsedDueDate = parseVnDate(dueDate);
 
     TaskPriority pri = TaskPriority.normal;
     if (priority == 'urgent' || priority == 'khẩn cấp') {
@@ -58,23 +79,34 @@ class ApiTaskModel {
     }
 
     TaskStatus st = TaskStatus.pending;
-    if (status == 'completed' || status == 'đã xong') {
+    if (status == 'completed' || status == 'done' || status == 'đã xong') {
       st = TaskStatus.completed;
-    } else if (status == 'in_progress' || status == 'đang làm') {
+    } else if (status == 'in_progress' || status == 'inProgress' || status == 'đang làm') {
       st = TaskStatus.inProgress;
     }
+
+    final isShift = sourceType == 'shift' || (shiftName != null && shiftName!.isNotEmpty);
+
+    final parsedCompletedAt = parseVnDate(completedAt);
+
+    final desc = (description == null || description!.trim().isEmpty)
+        ? 'Không có hướng dẫn'
+        : description!.trim();
 
     return TaskModel(
       id: id,
       title: title,
-      description: description ?? '',
-      sourceType: TaskSourceType.manager,
-      assignedByName: 'Quản lý chi nhánh',
-      branch: branchSlug ?? 'HN-1',
+      description: desc,
+      sourceType: isShift ? TaskSourceType.shift : TaskSourceType.manager,
+      assignedByName: assignedByName ?? '—',
+      shiftName: shiftName,
+      branch: branchId ?? '',
       dueDate: parsedDueDate,
       status: st,
       priority: pri,
-      assignedToName: assigneeId != null ? 'Nhân viên #$assigneeId' : 'Bạn',
+      assignedToEmail: assignedToEmail,
+      assignedToName: assignedToName ?? '—',
+      completedAt: parsedCompletedAt,
       requirePhoto: requirePhoto,
       proofPhotoUrl: proofUrl,
     );
@@ -86,10 +118,11 @@ class TaskRepository {
   final ApiClient api;
   TaskRepository({ApiClient? api}) : api = api ?? ApiClient();
 
-  Future<List<TaskModel>> getTasks({String? branchSlug, String? status}) async {
+  Future<List<TaskModel>> getTasks({String? status, String? assigneeId, String? workDate}) async {
     final query = <String, String>{};
-    if (branchSlug != null && branchSlug.isNotEmpty) query['branchSlug'] = branchSlug;
     if (status != null && status.isNotEmpty) query['status'] = status;
+    if (assigneeId != null && assigneeId.isNotEmpty) query['assignedTo'] = assigneeId;
+    if (workDate != null && workDate.isNotEmpty) query['workDate'] = workDate;
 
     final data = await api.getJson('/api/tasks', query: query);
     final List list = data is List ? data : [];
@@ -100,30 +133,51 @@ class TaskRepository {
         .toList();
   }
 
+  /// Body chỉ được chứa đúng TASK_FIELDS của work-service; mọi key thừa đều 400.
+  /// Việc cá nhân gửi `assignedTo` (employeeId UUID) — backend tự suy ra branchId.
+  /// Việc chung để `assignedTo: null` kèm bắt buộc `branchId` + `templateId` + `workDate`.
   Future<void> createTask({
     required String title,
     String? description,
-    required String branchSlug,
+    String? assigneeId,
+    String? branchId,
+    String? templateId,
+    String? workDate,
     String status = 'pending',
     String priority = 'normal',
     String? dueDate,
-    String? assigneeId,
+    bool requirePhoto = false,
   }) async {
+    final isShared = assigneeId == null || assigneeId.isEmpty;
     await api.postJson('/api/tasks', {
       'title': title,
-      'description': description ?? '',
-      'branchSlug': branchSlug,
+      if (description != null) 'description': description,
+      'assignedTo': isShared ? null : assigneeId,
+      if (isShared) 'branchId': branchId,
+      if (isShared) 'templateId': templateId,
+      if (isShared) 'workDate': workDate,
       'status': status,
       'priority': priority,
       if (dueDate != null) 'dueDate': dueDate,
-      if (assigneeId != null) 'assigneeId': assigneeId,
+      'requirePhoto': requirePhoto,
     });
+  }
+
+  static String apiStatus(String status) {
+    switch (status) {
+      case 'completed':
+        return 'done';
+      case 'inProgress':
+        return 'in_progress';
+      default:
+        return status;
+    }
   }
 
   Future<void> updateTaskStatus(String id, String status, {String? proofUrl}) async {
     await api.putJson('/api/tasks/$id', {
-      'status': status,
-      if (proofUrl != null) 'proofUrl': proofUrl,
+      'status': apiStatus(status),
+      if (proofUrl != null) 'proofPhotoUrl': proofUrl,
     });
   }
 

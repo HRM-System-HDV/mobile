@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import '../../core/constants/colors.dart';
+import '../../core/network/api_client.dart';
 import '../../core/state/user_scope.dart';
+import '../../core/utils/date_format.dart';
 import 'leave_repository.dart';
 
 class LeaveRequestItem {
@@ -31,20 +33,39 @@ class LeaveRequestScreen extends StatefulWidget {
 
 class _LeaveRequestScreenState extends State<LeaveRequestScreen> {
   final LeaveRepository _leaveRepo = LeaveRepository();
+  String? _loadedEmployeeId;
+  String? _loadError;
 
   @override
-  void initState() {
-    super.initState();
-    _fetchRequests();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final empId = UserScope.currentUser(context)?.employeeId ?? '';
+    if (_loadedEmployeeId != empId) {
+      _loadedEmployeeId = empId;
+      _fetchRequests();
+    }
   }
 
   Future<void> _fetchRequests() async {
     try {
-      final list = await _leaveRepo.getRequests();
+      // Đơn nghỉ phép keyed theo UUID nhân sự; id tài khoản identity không có
+      // đơn nào nên backend sẽ trả rỗng.
+      final empId = UserScope.currentUser(context)?.employeeId ?? '';
+      if (empId.isEmpty) {
+        if (mounted) {
+          setState(() {
+            _requests = [];
+            _loadError = 'Tài khoản chưa gắn hồ sơ nhân sự.';
+          });
+        }
+        return;
+      }
+      // Không lọc thì nhân viên xem được đơn nghỉ của cả chi nhánh.
+      final list = await _leaveRepo.getRequests(employeeId: empId);
       if (mounted) {
         final apiItems = list.where((m) => m.type == 'leave').map((m) {
           final title = m.title.replaceFirst('Đơn xin nghỉ: ', '');
-          String d = 'Hôm nay (Cả ngày)';
+          String d = '—';
           String r = m.content;
           if (m.content.contains(' - Lý do: ')) {
             final parts = m.content.split(' - Lý do: ');
@@ -53,29 +74,84 @@ class _LeaveRequestScreenState extends State<LeaveRequestScreen> {
           }
           return LeaveRequestItem(
             id: m.id,
-            leaveType: title.isNotEmpty ? title : 'Nghỉ phép',
+            leaveType: title.isNotEmpty ? title : '—',
             dates: d,
             reason: r,
             status: m.status,
-            createdAt: m.createdAt ?? 'Vừa xong',
+            createdAt: m.createdAt ?? '—',
           );
         }).toList();
 
         setState(() {
           _requests = apiItems;
+          _loadError = null;
         });
       }
-    } catch (_) {
-      // API lỗi thì giữ nguyên danh sách hiện tại (rỗng) để hiện empty state.
+    } catch (e) {
+      if (mounted) {
+        setState(() => _loadError = e is ApiException ? e.message : 'Không tải được đơn nghỉ phép');
+      }
     }
   }
 
   List<LeaveRequestItem> _requests = [];
 
+  /// Backend (`contentFields.request`) chỉ nhận ngày nghỉ dạng ISO YYYY-MM-DD.
+  String _isoDate(DateTime d) =>
+      '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  Widget _buildDateField({
+    required String label,
+    required DateTime value,
+    required DateTime firstDate,
+    required DateTime lastDate,
+    required ValueChanged<DateTime> onPicked,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(label, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+        const SizedBox(height: 6),
+        InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: () async {
+            final picked = await showDatePicker(
+              context: context,
+              initialDate: value,
+              firstDate: firstDate,
+              lastDate: lastDate,
+            );
+            if (picked != null) onPicked(picked);
+          },
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+            decoration: BoxDecoration(
+              border: Border.all(color: Colors.grey.shade400),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(
+              children: [
+                const FaIcon(FontAwesomeIcons.calendarDay, size: 16, color: AppColors.primary),
+                const SizedBox(width: 10),
+                Text(
+                  vnDate(value),
+                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                ),
+                const Spacer(),
+                const Text('Đổi ngày', style: TextStyle(fontSize: 12.5, color: AppColors.primary)),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   void _showCreateModal() {
     String selectedType = 'Nghỉ phép năm';
     String selectedDuration = 'Cả ngày';
     DateTime selectedDate = DateTime.now().add(const Duration(days: 1));
+    DateTime selectedEndDate = DateTime.now().add(const Duration(days: 1));
     final reasonController = TextEditingController();
 
     showModalBottomSheet(
@@ -141,6 +217,25 @@ class _LeaveRequestScreenState extends State<LeaveRequestScreen> {
                 onChanged: (val) => setModalState(() => selectedDuration = val!),
               ),
               const SizedBox(height: 12),
+              _buildDateField(
+                label: 'Ngày nghỉ',
+                value: selectedDate,
+                firstDate: DateTime.now().subtract(const Duration(days: 30)),
+                lastDate: DateTime.now().add(const Duration(days: 365)),
+                onPicked: (d) => setModalState(() {
+                  selectedDate = d;
+                  if (selectedEndDate.isBefore(d)) selectedEndDate = d;
+                }),
+              ),
+              const SizedBox(height: 12),
+              _buildDateField(
+                label: 'Đến ngày',
+                value: selectedEndDate,
+                firstDate: selectedDate,
+                lastDate: DateTime.now().add(const Duration(days: 365)),
+                onPicked: (d) => setModalState(() => selectedEndDate = d),
+              ),
+              const SizedBox(height: 12),
               const Text('Lý do nghỉ', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
               const SizedBox(height: 6),
               TextField(
@@ -162,10 +257,20 @@ class _LeaveRequestScreenState extends State<LeaveRequestScreen> {
                     );
                     return;
                   }
-                  final dateStr = '${selectedDate.day.toString().padLeft(2, '0')}/${selectedDate.month.toString().padLeft(2, '0')}/${selectedDate.year}';
+                  final dateStr = selectedEndDate == selectedDate
+                      ? vnDate(selectedDate)
+                      : '${vnDate(selectedDate)} - ${vnDate(selectedEndDate)}';
                   final user = UserScope.currentUser(context);
-                  final empId = user?.id ?? '';
-                  if (empId.isEmpty) return;
+                  final empId = user?.employeeId ?? '';
+                  if (empId.isEmpty) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        backgroundColor: AppColors.error,
+                        content: Text('❌ Tài khoản chưa gắn hồ sơ nhân sự'),
+                      ),
+                    );
+                    return;
+                  }
 
                   try {
                     await _leaveRepo.createRequest({
@@ -173,6 +278,8 @@ class _LeaveRequestScreenState extends State<LeaveRequestScreen> {
                       'title': 'Đơn xin nghỉ: $selectedType',
                       'content': '$dateStr ($selectedDuration) - Lý do: $reason',
                       'employeeId': empId,
+                      'leaveStartDate': _isoDate(selectedDate),
+                      'leaveEndDate': _isoDate(selectedEndDate),
                     });
                     if (modalCtx.mounted) {
                       Navigator.pop(modalCtx);
@@ -190,7 +297,7 @@ class _LeaveRequestScreenState extends State<LeaveRequestScreen> {
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
                         backgroundColor: AppColors.error,
-                        content: Text('❌ Gửi đơn xin nghỉ thất bại: $e'),
+                        content: Text('❌ Gửi đơn xin nghỉ thất bại: ${e is ApiException ? e.message : e}'),
                       ),
                     );
                   }
@@ -201,7 +308,7 @@ class _LeaveRequestScreenState extends State<LeaveRequestScreen> {
                   padding: const EdgeInsets.symmetric(vertical: 14),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                 ),
-                child: const Text('Gửi đơn xin nghỉ', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+                child: const Text('Gửi', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
               ),
             ],
           ),
@@ -231,59 +338,31 @@ class _LeaveRequestScreenState extends State<LeaveRequestScreen> {
         child: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          // Thẻ hạn mức phép năm
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [Color(0xFF2563EB), Color(0xFF1D4ED8)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-              borderRadius: BorderRadius.circular(16),
-              boxShadow: [
-                BoxShadow(
-                  color: const Color(0xFF2563EB).withValues(alpha: 0.3),
-                  blurRadius: 10,
-                  offset: const Offset(0, 4),
-                ),
-              ],
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text('Phép năm còn lại', style: TextStyle(color: Colors.white70, fontSize: 13)),
-                    const SizedBox(height: 4),
-                    const Text('10 / 12 ngày', style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 2),
-                    Text('Đã dùng 2 ngày • Hạn đến 31/12/${DateTime.now().year}', style: const TextStyle(color: Colors.white70, fontSize: 11)),
-                  ],
-                ),
-                const CircleAvatar(
-                  radius: 26,
-                  backgroundColor: Colors.white24,
-                  child: FaIcon(FontAwesomeIcons.umbrellaBeach, color: Colors.white, size: 28),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 20),
-
-          const Text('Lịch sử đơn nghỉ phép', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppColors.textPrimary)),
-          const SizedBox(height: 10),
-
           if (_requests.isEmpty)
             Container(
               padding: const EdgeInsets.symmetric(vertical: 36),
               alignment: Alignment.center,
-              child: const Column(
+              child: Column(
                 children: [
-                  FaIcon(FontAwesomeIcons.clipboardList, size: 36, color: Colors.grey),
-                  SizedBox(height: 10),
-                  Text('Chưa có đơn nghỉ phép nào', style: TextStyle(color: AppColors.textSecondary, fontSize: 13.5)),
+                  FaIcon(
+                    _loadError != null ? FontAwesomeIcons.triangleExclamation : FontAwesomeIcons.clipboardList,
+                    size: 36,
+                    color: _loadError != null ? AppColors.error : Colors.grey,
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    _loadError ?? 'Chưa có đơn nghỉ phép nào',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: _loadError != null ? AppColors.error : AppColors.textSecondary,
+                      fontSize: 13.5,
+                    ),
+                  ),
+                  if (_loadError != null) ...[
+                    const SizedBox(height: 6),
+                    const Text('Kéo xuống để thử lại.',
+                        style: TextStyle(color: AppColors.textSecondary, fontSize: 12.5)),
+                  ],
                 ],
               ),
             )
@@ -350,7 +429,7 @@ class _LeaveRequestScreenState extends State<LeaveRequestScreen> {
             const SizedBox(height: 4),
             Text('Lý do: ${item.reason}', style: const TextStyle(fontSize: 12.5, color: AppColors.textSecondary)),
             const SizedBox(height: 6),
-            Text('Gửi lúc: ${item.createdAt}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
+            Text('Gửi lúc: ${item.createdAt.trim().isEmpty || item.createdAt == '—' ? '—' : toVnDateTime(item.createdAt)}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
           ],
         ),
       ),

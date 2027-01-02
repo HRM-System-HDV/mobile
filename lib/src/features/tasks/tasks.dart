@@ -1,11 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../core/constants/colors.dart';
+import '../../core/network/api_client.dart';
 import '../../core/services/upload_service.dart';
 import '../../core/state/branch_scope.dart';
 import '../../core/widgets/branch_selector.dart';
+import '../../core/models/branch.dart';
 import '../../core/models/user.dart';
+import '../../core/utils/date_format.dart';
 import '../profile/employee_repository.dart';
+import '../schedule/shift_repository.dart';
 import 'task_service.dart';
 import 'task_repository.dart';
 
@@ -15,12 +19,7 @@ class TaskListScreen extends StatefulWidget {
 
   const TaskListScreen({
     super.key,
-    this.currentUser = const UserModel(
-      name: 'Nguyễn Thu Hà',
-      email: 'nhanvien@company.com',
-      role: 'staff',
-      roleTitle: 'Nhân viên',
-    ),
+    required this.currentUser,
     this.initialFilter,
   });
 
@@ -33,6 +32,13 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
   late TabController _tabController;
   List<TaskModel> _tasks = [];
   List<Map<String, dynamic>> _employeeList = [];
+  List<Branch> _branchList = [];
+  List<Map<String, dynamic>> _shiftTemplates = [];
+  String? _tasksError;
+  // Lỗi tải danh mục (chi nhánh/khung ca/nhân sự) để dialog giao việc không
+  // hiện danh sách rỗng như thể không có dữ liệu thật.
+  String? _catalogError;
+  bool _isLoading = true;
 
   final List<String> _tabs = [
     'Tất cả',
@@ -56,19 +62,46 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
       }
     }
 
-    _loadEmployees();
-    _loadTasks();
+    // Chờ animation trượt màn hình (~300ms) kết thúc rồi mới tải dữ liệu,
+    // tránh setState liên tục giữa transition gây giật khung hình.
+    Future.delayed(const Duration(milliseconds: 300), () {
+      if (mounted) _loadTasks();
+    });
+  }
+
+  Future<void> _loadBranchesAndTemplates() async {
+    try {
+      final branches = await EmployeeRepository().getBranches();
+      if (mounted) setState(() => _branchList = branches);
+    } catch (e) {
+      _catalogError = e is ApiException ? e.message : 'Không tải được danh sách chi nhánh/khung ca';
+    }
+
+    try {
+      final templates = await ShiftRepository().getTemplates();
+      if (mounted) setState(() => _shiftTemplates = templates);
+    } catch (e) {
+      _catalogError = e is ApiException ? e.message : 'Không tải được danh sách chi nhánh/khung ca';
+    }
   }
 
   Future<void> _loadEmployees() async {
     try {
       final emps = await EmployeeRepository().getEmployees();
       if (mounted) {
-        setState(() => _employeeList = emps);
+        setState(() {
+          _employeeList = emps;
+          _catalogError = null;
+        });
       }
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
-        setState(() => _employeeList = []);
+        setState(() {
+          _employeeList = [];
+          // Không được hiện "Chưa có dữ liệu nhân sự" như thể nhân sự thật
+          // không tồn tại: phải báo lỗi tải.
+          _catalogError = e is ApiException ? e.message : 'Không tải được danh sách nhân sự';
+        });
       }
     }
   }
@@ -85,13 +118,16 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
       if (mounted) {
         setState(() {
           _tasks = remoteTasks;
+          _tasksError = null;
+          _isLoading = false;
         });
       }
-    } catch (_) {
-      // Không dùng mock — lỗi thì hiện empty state.
+    } catch (e) {
+      // Giữ danh sách cũ, báo lỗi — không được giả vờ "đã xong hết việc".
       if (mounted) {
         setState(() {
-          _tasks = [];
+          _tasksError = e is ApiException ? e.message : 'Không tải được danh sách công việc';
+          _isLoading = false;
         });
       }
     }
@@ -112,18 +148,27 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
   }
 
   /// Xử lý hoàn thành công việc (chỉ có nút Hoàn thành, không có nút bắt đầu)
-  void _handleCompleteTask(TaskModel task) {
+  Future<void> _handleCompleteTask(TaskModel task) async {
     if (task.computedStatus == TaskStatus.completed) {
       // Cho phép hủy đánh dấu nếu cần
-      _taskRepo.updateTaskStatus(task.id, 'pending').catchError((_) {});
-      TaskService.updateTaskStatus(task.id, TaskStatus.pending);
-      _loadTasks();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Đã chuyển lại trạng thái cần làm: ${task.title}'),
-          backgroundColor: const Color(0xFF3B82F6),
-        ),
-      );
+      try {
+        await _taskRepo.updateTaskStatus(task.id, 'pending');
+        if (!mounted) return;
+        _loadTasks();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Đã chuyển lại trạng thái cần làm: ${task.title}'),
+            backgroundColor: AppColors.infoLight,
+          ),
+        );
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          backgroundColor: AppColors.error,
+          content: Text('❌ ${e is ApiException ? e.message : e}'),
+          duration: const Duration(seconds: 3),
+        ));
+      }
       return;
     }
 
@@ -132,16 +177,25 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
       _showPhotoProofSheet(task);
     } else {
       // Không yêu cầu chụp ảnh -> Hoàn thành trực tiếp
-      _taskRepo.updateTaskStatus(task.id, 'completed').catchError((_) {});
-      TaskService.completeTask(task.id);
-      _loadTasks();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('✓ Đã hoàn thành: ${task.title}'),
-          backgroundColor: AppColors.success,
-          duration: const Duration(seconds: 2),
-        ),
-      );
+      try {
+        await _taskRepo.updateTaskStatus(task.id, 'completed');
+        if (!mounted) return;
+        _loadTasks();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('✓ Đã hoàn thành: ${task.title}'),
+            backgroundColor: AppColors.success,
+            duration: const Duration(seconds: 2),
+          ),
+        );
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          backgroundColor: AppColors.error,
+          content: Text('❌ ${e is ApiException ? e.message : e}'),
+          duration: const Duration(seconds: 3),
+        ));
+      }
     }
   }
 
@@ -180,10 +234,10 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                   Container(
                     padding: const EdgeInsets.all(8),
                     decoration: BoxDecoration(
-                      color: const Color(0xFFDC2626).withValues(alpha: 0.1),
+                      color: AppColors.error.withValues(alpha: 0.1),
                       borderRadius: BorderRadius.circular(10),
                     ),
-                    child: const Icon(Icons.photo_camera_rounded, color: Color(0xFFDC2626), size: 24),
+                    child: const Icon(Icons.photo_camera_rounded, color: AppColors.error, size: 24),
                   ),
                   const SizedBox(width: 12),
                   const Expanded(
@@ -196,7 +250,7 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                         ),
                         Text(
                           'Quản trị viên bắt buộc chụp ảnh kết quả',
-                          style: TextStyle(fontSize: 12, color: Color(0xFFDC2626), fontWeight: FontWeight.w600),
+                          style: TextStyle(fontSize: 12, color: AppColors.error, fontWeight: FontWeight.w600),
                         ),
                       ],
                     ),
@@ -220,8 +274,18 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      task.description,
-                      style: const TextStyle(fontSize: 12.5, color: AppColors.textSecondary),
+                      task.description.trim().isEmpty
+                          ? 'Không có hướng dẫn'
+                          : task.description,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: task.description.trim().isEmpty || task.description == 'Không có hướng dẫn'
+                            ? Colors.grey.shade400
+                            : AppColors.textSecondary,
+                        fontStyle: task.description.trim().isEmpty || task.description == 'Không có hướng dẫn'
+                            ? FontStyle.italic
+                            : FontStyle.normal,
+                      ),
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -230,7 +294,7 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
               ),
               const SizedBox(height: 16),
 
-              // Chụp ảnh minh chứng tải lên Cloudinary
+              // Chụp ảnh minh chứng tải lên máy chủ nội bộ
               if (tempPhotoUrl == null)
                 InkWell(
                   onTap: isUploading
@@ -284,7 +348,7 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                             setSheetState(() => isUploading = false);
                             if (mounted) {
                               ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(content: Text('Lỗi tải ảnh lên Cloudinary: $e')),
+                                SnackBar(content: Text('Lỗi tải ảnh lên máy chủ: $e')),
                               );
                             }
                           }
@@ -293,9 +357,9 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                   child: Container(
                     height: 160,
                     decoration: BoxDecoration(
-                      color: const Color(0xFFFEF2F2),
+                      color: AppColors.errorBg,
                       borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: const Color(0xFFFCA5A5), style: BorderStyle.solid, width: 1.5),
+                      border: Border.all(color: AppColors.errorBorder, style: BorderStyle.solid, width: 1.5),
                     ),
                     child: Center(
                       child: isUploading
@@ -305,7 +369,7 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                                 CircularProgressIndicator(color: AppColors.primary),
                                 SizedBox(height: 12),
                                 Text(
-                                  'Đang tải ảnh lên Cloudinary...',
+                                  'Đang tải ảnh lên máy chủ...',
                                   style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AppColors.primary),
                                 ),
                               ],
@@ -319,17 +383,17 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                                     color: Colors.white,
                                     shape: BoxShape.circle,
                                   ),
-                                  child: const Icon(Icons.photo_camera_rounded, color: Color(0xFFDC2626), size: 32),
+                                  child: const Icon(Icons.photo_camera_rounded, color: AppColors.error, size: 32),
                                 ),
                                 const SizedBox(height: 10),
                                 const Text(
                                   'Bấm vào đây để chụp ảnh minh chứng',
-                                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold, color: Color(0xFF991B1B)),
+                                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold, color: AppColors.errorDark),
                                 ),
                                 const SizedBox(height: 4),
                                 const Text(
                                   '(Bắt buộc phải có ảnh để hoàn thành nhiệm vụ)',
-                                  style: TextStyle(fontSize: 11.5, color: Color(0xFFDC2626)),
+                                  style: TextStyle(fontSize: 11.5, color: AppColors.error),
                                 ),
                               ],
                             ),
@@ -345,6 +409,7 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                           borderRadius: BorderRadius.circular(16),
                           child: Image.network(
                             tempPhotoUrl!,
+                            headers: ApiClient.imageHeadersFor(tempPhotoUrl!),
                             height: 180,
                             width: double.infinity,
                             fit: BoxFit.cover,
@@ -418,15 +483,15 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                 onPressed: tempPhotoUrl == null
                     ? null
                     : () async {
-                        Navigator.pop(sheetCtx);
                         try {
                           await TaskRepository().updateTaskStatus(
                             task.id,
                             'completed',
                             proofUrl: tempPhotoUrl,
                           );
-                          _loadTasks();
+                          if (sheetCtx.mounted) Navigator.pop(sheetCtx);
                           if (!mounted) return;
+                          _loadTasks();
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
                               content: Text(
@@ -437,13 +502,11 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                           );
                         } catch (e) {
                           if (!mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text('❌ Hoàn thành thất bại: $e'),
-                              backgroundColor: Colors.red,
-                              duration: const Duration(seconds: 2),
-                            ),
-                          );
+                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                            backgroundColor: AppColors.error,
+                            content: Text('❌ ${e is ApiException ? e.message : e}'),
+                            duration: const Duration(seconds: 3),
+                          ));
                         }
                       },
                 icon: const Icon(Icons.check_rounded, size: 20),
@@ -532,17 +595,17 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
                     decoration: BoxDecoration(
-                      color: const Color(0xFFDC2626).withValues(alpha: 0.12),
+                      color: AppColors.error.withValues(alpha: 0.12),
                       borderRadius: BorderRadius.circular(8),
                     ),
                     child: const Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(Icons.photo_camera_outlined, size: 13, color: Color(0xFFDC2626)),
+                        Icon(Icons.photo_camera_outlined, size: 13, color: AppColors.error),
                         SizedBox(width: 4),
                         Text(
                           'Cần ảnh',
-                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFFDC2626)),
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: AppColors.error),
                         ),
                       ],
                     ),
@@ -575,11 +638,18 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
             ),
             const SizedBox(height: 8),
             Text(
-              task.description,
-              style: const TextStyle(
+              task.description.trim().isEmpty
+                  ? 'Không có hướng dẫn'
+                  : task.description,
+              style: TextStyle(
                 fontSize: 13.5,
                 height: 1.4,
-                color: AppColors.textSecondary,
+                color: task.description.trim().isEmpty || task.description == 'Không có hướng dẫn'
+                    ? Colors.grey.shade400
+                    : AppColors.textSecondary,
+                fontStyle: task.description.trim().isEmpty || task.description == 'Không có hướng dẫn'
+                    ? FontStyle.italic
+                    : FontStyle.normal,
               ),
             ),
             const SizedBox(height: 20),
@@ -591,20 +661,20 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
             _buildDetailRow(
               Icons.access_time_rounded,
               'Hạn hoàn thành',
-              '${task.dueDate.hour.toString().padLeft(2, '0')}:${task.dueDate.minute.toString().padLeft(2, '0')} ngày ${task.dueDate.day}/${task.dueDate.month}/${task.dueDate.year}',
+              task.dueDate == null ? 'Chưa đặt hạn' : vnDateTime(task.dueDate!),
               highlight: task.isOverdue,
             ),
             _buildDetailRow(
               Icons.photo_camera_outlined,
               'Yêu cầu ảnh chụp',
               task.requirePhoto ? 'Bắt buộc chụp ảnh kết quả' : 'Không bắt buộc',
-              valueColor: task.requirePhoto ? const Color(0xFFDC2626) : Colors.grey.shade700,
+              valueColor: task.requirePhoto ? AppColors.error : Colors.grey.shade700,
             ),
             if (task.completedAt != null)
               _buildDetailRow(
                 Icons.check_circle_outline_rounded,
                 'Đã hoàn thành lúc',
-                '${task.completedAt!.hour.toString().padLeft(2, '0')}:${task.completedAt!.minute.toString().padLeft(2, '0')} ngày ${task.completedAt!.day}/${task.completedAt!.month}',
+                vnDateTime(task.completedAt!),
                 valueColor: AppColors.success,
               ),
 
@@ -620,6 +690,7 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                 borderRadius: BorderRadius.circular(12),
                 child: Image.network(
                   task.proofPhotoUrl!,
+                  headers: ApiClient.imageHeadersFor(task.proofPhotoUrl!),
                   height: 150,
                   width: double.infinity,
                   fit: BoxFit.cover,
@@ -696,7 +767,7 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
               style: TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.w600,
-                color: valueColor ?? (highlight ? const Color(0xFFDC2626) : AppColors.textPrimary),
+                color: valueColor ?? (highlight ? AppColors.error : AppColors.textPrimary),
               ),
               textAlign: TextAlign.right,
             ),
@@ -707,17 +778,42 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
   }
 
   /// Dialog giao việc mới dành cho Quản lý & Quản trị viên
-  void _showCreateTaskDialog() {
+  Future<void> _showCreateTaskDialog() async {
+    // Chỉ tải nhân sự/chi nhánh/ca mẫu khi mở dialog, không tải lúc vào màn
+    // hình để tránh rebuild giữa animation điều hướng.
+    await Future.wait([_loadEmployees(), _loadBranchesAndTemplates()]);
+    if (!mounted) return;
     final titleCtrl = TextEditingController();
     final descCtrl = TextEditingController();
     TaskSourceType selectedSource = TaskSourceType.manager;
     TaskPriority selectedPriority = TaskPriority.normal;
-    String selectedShift = 'Ca Sáng (07:00 - 14:00)';
+
+    // Danh sách ca mẫu: giá trị gửi backend là templateId, nhãn là tên ca + giờ.
+    final shiftOptions = <String, String>{};
+    for (final t in _shiftTemplates) {
+      final id = t['id']?.toString() ?? '';
+      if (id.isEmpty) continue;
+      final name = t['name']?.toString() ?? 'Ca';
+      final start = t['startTime']?.toString() ?? '';
+      final end = t['endTime']?.toString() ?? '';
+      shiftOptions[id] = (start.isEmpty || end.isEmpty) ? name : '$name ($start - $end)';
+    }
+    String? selectedTemplateId = shiftOptions.keys.isNotEmpty ? shiftOptions.keys.first : null;
+
     final String? initialStaff = _employeeList.isNotEmpty
         ? _employeeList.first['name']?.toString()
         : null;
     String? assignedPerson = initialStaff;
-    bool requirePhoto = false; // Quản trị viên được phép yêu cầu chụp ảnh hoặc không
+
+    // Chi nhánh
+    final currentScopeBranch = BranchScope.selectedBranch(context);
+    String targetBranchId = currentScopeBranch?.id ??
+        (_branchList.isNotEmpty ? _branchList.first.id : '');
+
+    // Hạn chót mặc định: hôm nay (backend lưu dueDate dạng ngày).
+    DateTime selectedDeadline = DateTime.now();
+
+    bool requirePhoto = false;
 
     showModalBottomSheet(
       context: context,
@@ -756,80 +852,110 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 16),
+
+                // Tiêu đề
                 TextField(
                   controller: titleCtrl,
                   decoration: InputDecoration(
                     labelText: 'Tiêu đề công việc *',
-                    hintText: 'Ví dụ: Kiểm tra quầy bar, đối chiếu hoá đơn...',
+                    hintText: 'Ví dụ: Kiểm tra quầy bar, đối soát phiếu thu...',
                     border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                     prefixIcon: const Icon(Icons.assignment_outlined, size: 22),
                   ),
                 ),
                 const SizedBox(height: 12),
-                TextField(
-                  controller: descCtrl,
-                  maxLines: 3,
-                  decoration: InputDecoration(
-                    labelText: 'Mô tả chi tiết / Chỉ đạo',
-                    hintText: 'Nội dung hướng dẫn thực hiện cho nhân sự...',
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                ),
-                const SizedBox(height: 14),
+
+                // Hình thức giao việc (manager vs shift)
                 DropdownButtonFormField<TaskSourceType>(
                   initialValue: selectedSource,
                   decoration: InputDecoration(
-                    labelText: 'Hình thức giao việc',
+                    labelText: 'Phân loại nguồn việc',
                     border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                   ),
                   items: const [
                     DropdownMenuItem(value: TaskSourceType.manager, child: Text('📌 Quản lý giao riêng')),
-                    DropdownMenuItem(value: TaskSourceType.shift, child: Text('🔄 Giao cố định theo ca')),
+                    DropdownMenuItem(value: TaskSourceType.shift, child: Text('🔄 Cố định theo ca làm việc')),
                   ],
                   onChanged: (val) {
                     if (val != null) setDialogState(() => selectedSource = val);
                   },
                 ),
                 const SizedBox(height: 12),
+
                 if (selectedSource == TaskSourceType.shift) ...[
+                  // Ca làm việc áp dụng
                   DropdownButtonFormField<String>(
-                    initialValue: selectedShift,
+                    initialValue: selectedTemplateId,
                     decoration: InputDecoration(
-                      labelText: 'Ca làm việc áp dụng',
+                      labelText: 'Ca làm việc áp dụng (từ DB)',
+                      hintText: _shiftTemplates.isEmpty
+                          ? (_catalogError ?? 'Chưa có dữ liệu khung ca mẫu')
+                          : null,
                       border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                     ),
-                    items: const [
-                      DropdownMenuItem(value: 'Ca Sáng (07:00 - 14:00)', child: Text('Ca Sáng (07:00 - 14:00)')),
-                      DropdownMenuItem(value: 'Ca Chiều (14:00 - 22:00)', child: Text('Ca Chiều (14:00 - 22:00)')),
-                      DropdownMenuItem(value: 'Ca Tối (18:00 - 23:00)', child: Text('Ca Tối (18:00 - 23:00)')),
-                    ],
+                    items: shiftOptions.entries
+                        .map((e) => DropdownMenuItem(value: e.key, child: Text(e.value)))
+                        .toList(),
                     onChanged: (val) {
-                      if (val != null) setDialogState(() => selectedShift = val);
+                      if (val != null) setDialogState(() => selectedTemplateId = val);
                     },
                   ),
+                  const SizedBox(height: 12),
+                  // Chi nhánh áp dụng
+                  if (_branchList.isNotEmpty)
+                    DropdownButtonFormField<String>(
+                      initialValue: _branchList.any((b) => b.id == targetBranchId)
+                          ? targetBranchId
+                          : _branchList.first.id,
+                      decoration: InputDecoration(
+                        labelText: 'Chi nhánh áp dụng',
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                      items: _branchList
+                          .map((b) => DropdownMenuItem(
+                              value: b.id, child: Text('${b.name} (${b.branchCode})')))
+                          .toList(),
+                      onChanged: (val) {
+                        if (val != null) setDialogState(() => targetBranchId = val);
+                      },
+                    ),
+                  const SizedBox(height: 12),
                 ] else ...[
+                  // Nhân sự thực hiện
                   DropdownButtonFormField<String>(
                     initialValue: assignedPerson,
                     decoration: InputDecoration(
-                      labelText: 'Nhân sự thực hiện (Giao riêng)',
-                      hintText: _employeeList.isEmpty ? 'Chưa có dữ liệu nhân sự' : null,
+                      labelText: 'Người thực hiện (Nhân sự) *',
+                      hintText: _employeeList.isEmpty
+                          ? (_catalogError ?? 'Chưa có dữ liệu nhân sự')
+                          : null,
                       border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                     ),
-                    // Chỉ load từ getEmployees() — rỗng thì dropdown rỗng.
                     items: _employeeList.map((e) {
-                            final name = e['name']?.toString() ?? 'Nhân viên';
-                            final role = e['role']?.toString() ?? 'Nhân viên';
-                            return DropdownMenuItem(
-                              value: name,
-                              child: Text('$name ($role)'),
-                            );
-                          }).toList(),
+                      final name = e['name']?.toString() ?? 'Nhân viên';
+                      final role = e['role']?.toString() ?? 'Nhân viên';
+                      final empBranchId = e['branchId']?.toString() ?? '';
+                      // Map id chi nhánh→tên từ _branchList đã nạp; không map được giữ nguyên.
+                      String branchLabel = empBranchId;
+                      for (final b in _branchList) {
+                        if (b.id == empBranchId || b.branchCode == empBranchId) {
+                          branchLabel = b.name;
+                          break;
+                        }
+                      }
+                      return DropdownMenuItem(
+                        value: name,
+                        child: Text('$name ($role${empBranchId.isNotEmpty ? ' - $branchLabel' : ''})'),
+                      );
+                    }).toList(),
                     onChanged: (val) {
                       if (val != null) setDialogState(() => assignedPerson = val);
                     },
                   ),
+                  const SizedBox(height: 12),
                 ],
-                const SizedBox(height: 12),
+
+                // Mức độ ưu tiên
                 DropdownButtonFormField<TaskPriority>(
                   initialValue: selectedPriority,
                   decoration: InputDecoration(
@@ -845,41 +971,98 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                     if (val != null) setDialogState(() => selectedPriority = val);
                   },
                 ),
+                const SizedBox(height: 12),
+
+                // Hạn chót hoàn thành (Deadline)
+                InkWell(
+                  onTap: () async {
+                    final pickedDate = await showDatePicker(
+                      context: sheetCtx,
+                      initialDate: selectedDeadline,
+                      firstDate: DateTime.now().subtract(const Duration(days: 1)),
+                      lastDate: DateTime.now().add(const Duration(days: 365)),
+                    );
+                    if (pickedDate != null) {
+                      setDialogState(() => selectedDeadline = pickedDate);
+                    }
+                  },
+                  borderRadius: BorderRadius.circular(12),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: Colors.grey.shade400),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Hạn chót hoàn thành (Deadline) *',
+                              style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              vnDate(selectedDeadline),
+                              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: AppColors.textPrimary),
+                            ),
+                          ],
+                        ),
+                        const Icon(Icons.calendar_today_rounded, size: 20, color: AppColors.primary),
+                      ],
+                    ),
+                  ),
+                ),
                 const SizedBox(height: 14),
 
-                // Tuỳ chọn yêu cầu chụp ảnh kết quả của Quản trị viên
+                // Yêu cầu chụp ảnh minh chứng
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                   decoration: BoxDecoration(
-                    color: requirePhoto ? const Color(0xFFFEF2F2) : Colors.grey.shade50,
+                    color: requirePhoto ? AppColors.errorBg : Colors.grey.shade50,
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(
-                      color: requirePhoto ? const Color(0xFFFCA5A5) : Colors.grey.shade200,
+                      color: requirePhoto ? AppColors.errorBorder : Colors.grey.shade200,
                     ),
                   ),
                   child: SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text(
-                      'Yêu cầu chụp ảnh minh chứng',
+                      'Yêu cầu chụp ảnh minh chứng kết quả',
                       style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold, color: AppColors.textPrimary),
                     ),
                     subtitle: const Text(
-                      'Bắt buộc nhân viên chụp ảnh kết quả mới được bấm hoàn thành',
+                      'Bắt buộc nhân viên chụp ảnh thực tế mới được hoàn thành',
                       style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
                     ),
                     secondary: Icon(
                       Icons.photo_camera_outlined,
-                      color: requirePhoto ? const Color(0xFFDC2626) : Colors.grey.shade500,
+                      color: requirePhoto ? AppColors.error : Colors.grey.shade500,
                     ),
                     value: requirePhoto,
-                    activeThumbColor: const Color(0xFFDC2626),
+                    activeThumbColor: AppColors.error,
                     onChanged: (bool val) {
                       setDialogState(() => requirePhoto = val);
                     },
                   ),
                 ),
+                const SizedBox(height: 12),
 
+                // Mô tả chi tiết
+                TextField(
+                  controller: descCtrl,
+                  maxLines: 3,
+                  decoration: InputDecoration(
+                    labelText: 'Mô tả chi tiết / Hướng dẫn thực hiện',
+                    hintText: 'Nội dung chi tiết, các tiêu chuẩn hoặc lưu ý cần kiểm tra...',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
                 const SizedBox(height: 20),
+
+                // Nút tạo
                 ElevatedButton(
                   style: ElevatedButton.styleFrom(
                     backgroundColor: AppColors.primary,
@@ -895,31 +1078,46 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                     }
 
                     final bool isShift = selectedSource == TaskSourceType.shift;
-                    final branch = BranchScope.selectedBranch(context);
-                    final branchSlug = branch?.slug ?? 'hn-1';
 
                     String? assigneeId;
-                    if (!isShift && assignedPerson != null) {
-                      final match = _employeeList.firstWhere(
+                    if (!isShift) {
+                      final emp = _employeeList.firstWhere(
                         (e) => e['name']?.toString() == assignedPerson,
                         orElse: () => <String, dynamic>{},
                       );
-                      assigneeId = match['id']?.toString();
+                      assigneeId = emp['id']?.toString();
+                      if (assigneeId == null || assigneeId.isEmpty) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('Vui lòng chọn người thực hiện')),
+                        );
+                        return;
+                      }
+                    } else if (selectedTemplateId == null || targetBranchId.isEmpty) {
+                      // Việc chung bắt buộc branchId + templateId + workDate.
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Vui lòng chọn chi nhánh và khung ca áp dụng')),
+                      );
+                      return;
                     }
 
                     final priStr = selectedPriority == TaskPriority.urgent
                         ? 'urgent'
                         : (selectedPriority == TaskPriority.high ? 'high' : 'normal');
 
+                    // dueDate/workDate gửi lên phải là YYYY-MM-DD.
+                    final dueDateStr = toIsoDate(vnDate(selectedDeadline));
+
                     try {
                       await _taskRepo.createTask(
                         title: titleCtrl.text.trim(),
-                        description: descCtrl.text.trim().isEmpty
-                            ? 'Thực hiện theo chỉ đạo của quản lý.'
-                            : descCtrl.text.trim(),
-                        branchSlug: branchSlug,
+                        description: descCtrl.text.trim(),
                         priority: priStr,
+                        dueDate: dueDateStr,
                         assigneeId: assigneeId,
+                        branchId: targetBranchId,
+                        templateId: selectedTemplateId,
+                        workDate: dueDateStr,
+                        requirePhoto: requirePhoto,
                       );
                       if (sheetCtx.mounted) {
                         Navigator.pop(sheetCtx);
@@ -929,18 +1127,17 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
 
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(
-                          content: Text('✓ Đã giao việc thành công cho ${assignedPerson ?? 'nhân sự đã chọn'}!'),
+                          content: Text('✓ Đã giao việc thành công: ${titleCtrl.text.trim()}'),
                           backgroundColor: AppColors.success,
                         ),
                       );
                     } catch (e) {
                       if (!mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text('❌ Giao việc thất bại: $e'),
-                          backgroundColor: Colors.red,
-                        ),
-                      );
+                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                        backgroundColor: AppColors.error,
+                        content: Text('❌ ${e is ApiException ? e.message : e}'),
+                        duration: const Duration(seconds: 3),
+                      ));
                     }
                   },
                   child: const Text(
@@ -973,7 +1170,7 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
           onPressed: () => Navigator.pop(context),
         ),
         title: const Text(
-          'Công việc cần làm',
+          'Giao việc & Nhiệm vụ',
           style: TextStyle(color: AppColors.textPrimary, fontWeight: FontWeight.bold, fontSize: 17),
         ),
         actions: [
@@ -1008,6 +1205,49 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
         controller: _tabController,
         children: List.generate(_tabs.length, (tabIndex) {
           final filtered = _filterTasks(tabIndex);
+
+          // Đang tải lần đầu: hiện spinner thay vì chớp empty-state rồi nhảy
+          // sang danh sách gây giật giao diện.
+          if (_isLoading && _tasks.isEmpty) {
+            return const Center(
+              child: CircularProgressIndicator(color: AppColors.primary),
+            );
+          }
+
+          if (_tasksError != null && _tasks.isEmpty) {
+            return RefreshIndicator(
+              onRefresh: _loadTasks,
+              color: AppColors.primary,
+              child: ListView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                children: [
+                  const SizedBox(height: 120),
+                  Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(Icons.cloud_off_rounded, size: 48, color: AppColors.error),
+                        const SizedBox(height: 14),
+                        const Text(
+                          'Không tải được danh sách công việc',
+                          style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AppColors.textPrimary),
+                        ),
+                        const SizedBox(height: 4),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 32),
+                          child: Text(
+                            '${_tasksError!}\nKéo xuống để thử lại.',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(fontSize: 12.5, color: AppColors.textSecondary),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }
 
           if (filtered.isEmpty) {
             return RefreshIndicator(
@@ -1074,7 +1314,7 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(
-          color: isOverdue ? const Color(0xFFFCA5A5) : Colors.grey.shade200,
+          color: isOverdue ? AppColors.errorBorder : Colors.grey.shade200,
           width: isOverdue ? 1.2 : 1,
         ),
       ),
@@ -1128,7 +1368,7 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 if (task.priority == TaskPriority.urgent) ...[
-                                  const Icon(Icons.local_fire_department_rounded, size: 13, color: Color(0xFFDC2626)),
+                                  const Icon(Icons.local_fire_department_rounded, size: 13, color: AppColors.error),
                                   const SizedBox(width: 2),
                                 ],
                                 Text(
@@ -1144,17 +1384,17 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
                             decoration: BoxDecoration(
-                              color: const Color(0xFFDC2626).withValues(alpha: 0.10),
+                              color: AppColors.error.withValues(alpha: 0.10),
                               borderRadius: BorderRadius.circular(6),
                             ),
                             child: const Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(Icons.photo_camera_outlined, size: 12, color: Color(0xFFDC2626)),
+                                Icon(Icons.photo_camera_outlined, size: 12, color: AppColors.error),
                                 SizedBox(width: 3),
                                 Text(
                                   'Cần ảnh',
-                                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFFDC2626)),
+                                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: AppColors.error),
                                 ),
                               ],
                             ),
@@ -1169,17 +1409,17 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
                       decoration: BoxDecoration(
-                        color: const Color(0xFFDC2626).withValues(alpha: 0.12),
+                        color: AppColors.error.withValues(alpha: 0.12),
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: const Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(Icons.warning_amber_rounded, size: 13, color: Color(0xFFDC2626)),
+                          Icon(Icons.warning_amber_rounded, size: 13, color: AppColors.error),
                           SizedBox(width: 3),
                           Text(
                             'Quá giờ',
-                            style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Color(0xFFDC2626)),
+                            style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: AppColors.error),
                           ),
                         ],
                       ),
@@ -1218,7 +1458,7 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                         border: Border.all(
                           color: isDone
                               ? AppColors.success
-                              : (task.requirePhoto ? const Color(0xFFDC2626) : Colors.grey.shade400),
+                              : (task.requirePhoto ? AppColors.error : Colors.grey.shade400),
                           width: 1.8,
                         ),
                       ),
@@ -1226,7 +1466,7 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                       child: isDone
                           ? const Icon(Icons.check_rounded, size: 18, color: Colors.white)
                           : (task.requirePhoto
-                              ? const Icon(Icons.photo_camera_rounded, size: 14, color: Color(0xFFDC2626))
+                              ? const Icon(Icons.photo_camera_rounded, size: 14, color: AppColors.error)
                               : null),
                     ),
                   ),
@@ -1245,10 +1485,20 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          task.description,
+                          task.description.trim().isEmpty
+                              ? 'Không có hướng dẫn'
+                              : task.description,
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: task.description.trim().isEmpty || task.description == 'Không có hướng dẫn'
+                                ? Colors.grey.shade400
+                                : Colors.grey.shade600,
+                            fontStyle: task.description.trim().isEmpty || task.description == 'Không có hướng dẫn'
+                                ? FontStyle.italic
+                                : FontStyle.normal,
+                          ),
                         ),
                       ],
                     ),
@@ -1271,14 +1521,16 @@ class _TaskListScreenState extends State<TaskListScreen> with SingleTickerProvid
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
-                  Icon(Icons.access_time_rounded, size: 14, color: isOverdue ? const Color(0xFFDC2626) : Colors.grey.shade600),
+                  Icon(Icons.access_time_rounded, size: 14, color: isOverdue ? AppColors.error : Colors.grey.shade600),
                   const SizedBox(width: 4),
                   Text(
-                    '${task.dueDate.hour.toString().padLeft(2, '0')}:${task.dueDate.minute.toString().padLeft(2, '0')}',
+                    task.dueDate == null
+                        ? '—'
+                        : '${task.dueDate!.hour.toString().padLeft(2, '0')}:${task.dueDate!.minute.toString().padLeft(2, '0')}',
                     style: TextStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.bold,
-                      color: isOverdue ? const Color(0xFFDC2626) : Colors.grey.shade700,
+                      color: isOverdue ? AppColors.error : Colors.grey.shade700,
                     ),
                   ),
                 ],

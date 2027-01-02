@@ -1,11 +1,11 @@
-import '../../core/models/branch.dart';
 import '../../core/models/device_session.dart';
 import '../../core/models/user.dart';
 import '../../core/network/api_client.dart';
+import '../profile/employee_repository.dart';
 
 /// Tầng data cho Auth: gọi API thật qua api-gateway về identity-service.
 ///
-/// - Đăng nhập: `POST /api/auth/login` (server set cookie `hrm-session`).
+/// - Đăng nhập: `POST /api/auth/login` (chỉ dùng `Authorization: Bearer`).
 /// - Kiểm tra phiên: `GET /api/auth/me`.
 /// - Đăng xuất: `POST /api/auth/logout`.
 /// - Đổi mật khẩu: `POST /api/auth/change-password`.
@@ -15,52 +15,79 @@ class AuthRepository {
   final ApiClient api;
   AuthRepository({ApiClient? api}) : api = api ?? ApiClient();
 
+  /// `toSafeUser` chỉ trả id, employeeId, email, name, systemRole, role,
+  /// branchId. `systemRole` là quyền quyết định vai trò, `role` chỉ là fallback.
   UserModel _toUser(Map<String, dynamic> j) {
-    final slug = (j['branchSlug']?.toString() ?? 'HN-1').toLowerCase();
-    final branch = branchById(slug);
     return UserModel(
       id: j['id']?.toString() ?? '',
+      employeeId: j['employeeId']?.toString(),
       name: j['name']?.toString() ?? '',
       email: j['email']?.toString() ?? '',
-      phone: j['phone']?.toString() ?? '',
-      role: j['role']?.toString() ?? 'staff',
-      roleTitle: j['roleTitle']?.toString() ?? '',
-      assignedBranchId: branch.id,
-      gender: j['gender']?.toString() ?? '',
-      birthDate: j['birthDate']?.toString() ?? '',
-      province: j['province']?.toString() ?? '',
-      ward: j['ward']?.toString() ?? '',
-      street: j['street']?.toString() ?? '',
-      cccd: j['cccd']?.toString() ?? '',
-      issueDate: j['issueDate']?.toString() ?? '',
-      issuePlace: j['issuePlace']?.toString() ?? '',
-      salaryType: j['salaryType']?.toString() ?? 'hourly',
-      hourlySalary: (j['hourlySalary'] as num?)?.toDouble() ?? 0.0,
-      baseSalary: (j['baseSalary'] as num?)?.toDouble() ?? 0.0,
-      bankName: j['bankName']?.toString() ?? '',
-      bankAccountNumber: j['bankAccountNumber']?.toString() ?? '',
-      bankAccountName: j['bankAccountName']?.toString() ?? '',
-      avatarUrl: j['avatarUrl']?.toString(),
-      cccdFrontUrl: j['cccdFrontUrl']?.toString(),
-      cccdBackUrl: j['cccdBackUrl']?.toString(),
+      role: j['systemRole']?.toString() ?? j['role']?.toString() ?? 'staff',
+      assignedBranchId: j['branchId']?.toString(),
     );
   }
 
+  /// Hồ sơ chi tiết (địa chỉ, CCCD, ngân hàng) lấy từ organization-service
+  /// theo **employeeId** — truyền id tài khoản vào đây sẽ bị backend chặn 403.
+  Future<UserModel> _withEmployeeProfile(UserModel userModel) async {
+    final employeeId = userModel.employeeId;
+    if (employeeId == null || employeeId.isEmpty) return userModel;
+    try {
+      final profile = await EmployeeRepository(api: api).getEmployee(employeeId);
+      if (profile == null) return userModel;
+      return userModel.copyWith(
+        gender: profile['gender']?.toString(),
+        birthDate: profile['birthDate']?.toString(),
+        province: profile['province']?.toString(),
+        ward: profile['ward']?.toString(),
+        street: profile['street']?.toString(),
+        cccd: profile['cccd']?.toString(),
+        issueDate: profile['issueDate']?.toString(),
+        issuePlace: profile['issuePlace']?.toString(),
+        salaryType: profile['salaryType']?.toString(),
+        cccdBackUrl: profile['cccdBack']?.toString(),
+        bankName: profile['bankName']?.toString(),
+        bankAccountNumber: profile['bankAccountNumber']?.toString(),
+        bankAccountName: profile['bankAccountName']?.toString(),
+      );
+    } catch (_) {
+      return userModel;
+    }
+  }
+
   /// Đăng nhập bằng email + mật khẩu, trả về user từ server.
-  Future<UserModel> login(String email, String password) async {
+  /// [rememberMe] quyết định có ghi token vào Keychain/Keystore hay không.
+  Future<UserModel> login(String email, String password, {bool rememberMe = false}) async {
     final data = await api.postJson('/api/auth/login', {
       'email': email.trim(),
       'password': password,
     });
+    if (data is Map && data.containsKey('accessToken')) {
+      api.setSession(
+        accessToken: data['accessToken']?.toString(),
+        refreshToken: data['refreshToken']?.toString(),
+        deviceSessionId: data['deviceSessionId']?.toString(),
+      );
+    }
+    await ApiClient.persistSession(remember: rememberMe);
+    // Tiền tải trước danh sách chi nhánh từ DB thật
+    try {
+      await EmployeeRepository(api: api).getBranches();
+    } catch (_) {}
     final user = (data as Map)['user'] as Map<String, dynamic>;
-    return _toUser(user);
+    return _withEmployeeProfile(_toUser(user));
   }
 
   /// Lấy phiên hiện tại. Trả về null khi chưa/chưa còn đăng nhập.
   Future<UserModel?> me() async {
     try {
       final data = await api.getJson('/api/auth/me');
-      return _toUser((data as Map).cast<String, dynamic>());
+      // Tiền tải trước danh sách chi nhánh từ DB thật
+      try {
+        await EmployeeRepository(api: api).getBranches();
+      } catch (_) {}
+      return await _withEmployeeProfile(_toUser((data as Map).cast<String, dynamic>()));
     } on ApiException {
       return null;
     }
@@ -68,10 +95,16 @@ class AuthRepository {
 
   Future<void> logout() async {
     try {
-      await api.postJson('/api/auth/logout', {});
+      // Gửi refresh token để backend thu hồi phiên thật.
+      await api.postJson('/api/auth/logout', {
+        'refreshToken': ApiClient.currentRefreshToken ?? '',
+      });
     } on ApiException {
       // Mất mạng vẫn cho đăng xuất cục bộ để không kẹt phiên.
     }
+    // Xóa sau khi gọi API để request logout vẫn còn token xác thực.
+    ApiClient.clearSession();
+    await ApiClient.clearPersistedSession();
   }
 
   /// Đổi mật khẩu tài khoản
@@ -82,12 +115,13 @@ class AuthRepository {
     });
   }
 
-  /// Yêu cầu đặt lại mật khẩu về mặc định
+  /// Xin cấp lại mật khẩu. Hệ thống không tự reset: quản trị viên sẽ cấp mật khẩu tạm.
   Future<String> forgotPassword(String email) async {
     final res = await api.postJson('/api/auth/forgot-password', {
       'email': email.trim(),
     });
-    return (res as Map?)?['message']?.toString() ?? 'Mật khẩu đã được đặt lại về 123456';
+    return (res as Map?)?['message']?.toString() ??
+        'Nếu email đã đăng ký, hãy kiểm tra hộp thư để đặt lại mật khẩu.';
   }
 
   /// Lấy danh sách thiết bị đang đăng nhập
@@ -105,5 +139,3 @@ class AuthRepository {
     await api.delete('/api/auth/devices/$deviceId');
   }
 }
-
-

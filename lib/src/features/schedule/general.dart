@@ -1,31 +1,51 @@
 import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+import 'package:go_router/go_router.dart';
 import '../../core/constants/colors.dart';
+import '../../core/network/api_client.dart';
 import '../../core/state/branch_scope.dart';
 import '../../core/state/user_scope.dart';
 import '../../core/widgets/week_strip.dart';
+import '../../core/utils/date_format.dart';
+import '../attendance/attendance_repository.dart';
 import 'shift_repository.dart';
 import '../profile/employee_repository.dart';
-import 'staff_detail.dart';
 
 class StaffInShift {
   final String id;
   final String name;
   final String role;
-  final String avatarUrl;
   final String checkInStatus; // 'checked_in', 'in_progress', 'not_yet'
   final String checkInTime;
+  final String checkOutTime;
   final String phone;
+
+  /// Id dòng ca thật từ `GET /api/shifts` — cần cho lượt bổ sung chấm công.
+  final String shiftId;
+
+  /// `attendanceState` của ca: not_started | working | completed |
+  /// missed_checkin | missed_checkout; 'missed_checkout' = ca bị bỏ qua vì quá
+  /// hạn chốt ra (đã check-in nhưng chưa checkOut trong cửa sổ cho phép).
+  final String attendanceStatus;
 
   const StaffInShift({
     this.id = '',
     required this.name,
     required this.role,
-    this.avatarUrl = '',
     required this.checkInStatus,
     required this.checkInTime,
+    this.checkOutTime = '',
     required this.phone,
+    this.shiftId = '',
+    this.attendanceStatus = '',
   });
+
+  /// Ca bị bỏ qua: đã vào ca nhưng không chốt ra trong thời gian cho phép.
+  /// `checkOut` được backend giữ nguyên `null` nên ca này không được tính công.
+  bool get isSkippedCheckout =>
+      attendanceStatus == 'missed_checkout' &&
+      checkInTime.isNotEmpty &&
+      checkOutTime.isEmpty;
 }
 
 class GeneralShiftModel {
@@ -35,6 +55,7 @@ class GeneralShiftModel {
   final String endTime;
   final String status; // 'active', 'upcoming', 'completed'
   final List<StaffInShift> staffList;
+  final int staffCount;
 
   const GeneralShiftModel({
     required this.id,
@@ -43,10 +64,11 @@ class GeneralShiftModel {
     required this.endTime,
     required this.status,
     required this.staffList,
+    required this.staffCount,
   });
 
-  String get timeRange => '$startTime - $endTime';
-  int get staffCount => staffList.length;
+  String get timeRange =>
+      (startTime.isEmpty || endTime.isEmpty) ? '—' : '$startTime - $endTime';
 }
 
 class GeneralDayModel {
@@ -64,18 +86,33 @@ class GeneralDayModel {
 }
 
 class GeneralScheduleScreen extends StatefulWidget {
-  const GeneralScheduleScreen({super.key});
+  const GeneralScheduleScreen({super.key, this.api});
+
+  final ApiClient? api;
 
   @override
   State<GeneralScheduleScreen> createState() => _GeneralScheduleScreenState();
 }
 
 class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
-  final ShiftRepository _shiftRepo = ShiftRepository();
-  final EmployeeRepository _empRepo = EmployeeRepository();
+  late final ShiftRepository _shiftRepo = ShiftRepository(api: widget.api);
+  late final EmployeeRepository _empRepo = EmployeeRepository(api: widget.api);
+  late final AttendanceRepository _attRepo = AttendanceRepository(api: widget.api);
   List<ApiShiftModel> _apiShifts = [];
+  List<Map<String, dynamic>> _shiftSummary = [];
   List<Map<String, dynamic>> _apiEmployees = [];
-  String? _loadedBranchSlug;
+  List<Map<String, dynamic>> _apiTemplates = [];
+  // Ngưỡng cho phép vào ca muộn (phút); backend mặc định 0, giá trị thật lấy
+  // từ GET /api/attendance/config theo chi nhánh.
+  int _gracePeriodMinutes = 0;
+  // Thời gian cho phép chốt ra sau khi hết ca (phút); 60 là mặc định của
+  // backend, 0 = tính năng tắt. Màn này chỉ đọc cấu hình để dùng, việc lưu
+  // thuộc về màn "Cấu hình chấm công" (PUT /api/attendance/config).
+  int _checkoutWindowMinutes = 60;
+  String? _loadedBranchId;
+  String? _loadedUserId;
+  int _loadVersion = 0;
+  String? _loadError;
 
   // Offset tuần so với tuần hiện tại (0: Tuần này, -1: Tuần trước, 1: Tuần sau, -2, 2, ...)
   int _weekOffset = 0;
@@ -89,7 +126,7 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
   DateTime get _thisWeekMonday => _getMonday(_today);
 
   // Set các ID ca đang được mở rộng xổ xuống
-  final Set<String> _expandedShiftIds = {'shift_1', 'shift_2'};
+  final Set<String> _expandedShiftIds = {'shift_0', 'shift_1', 'shift_2'};
 
   @override
   void initState() {
@@ -100,48 +137,82 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final branch = BranchScope.selectedBranch(context);
-    if (_loadedBranchSlug != branch?.slug) {
-      _loadedBranchSlug = branch?.slug;
+    final user = UserScope.currentUser(context);
+    final branchId = user?.isAdmin == true
+        ? BranchScope.selectedBranch(context)?.id
+        : user?.assignedBranchId;
+    if (_loadVersion == 0 || _loadedBranchId != branchId || _loadedUserId != user?.id) {
+      _loadedUserId = user?.id;
+      _shiftSummary = [];
+      _loadedBranchId = branchId;
+      _apiShifts = [];
+      _apiEmployees = [];
+      _apiTemplates = [];
+      _loadError = null;
       _loadGeneralData();
     }
   }
 
   Future<void> _loadGeneralData() async {
+    final branchId = _loadedBranchId;
+    final version = ++_loadVersion;
     try {
-      final branch = BranchScope.selectedBranch(context);
-      final emps = await _empRepo.getEmployees();
-      final shifts = await _shiftRepo.getShifts(branchSlug: branch?.slug);
-      if (mounted) {
-        setState(() {
-          _apiEmployees = emps;
-          _apiShifts = shifts;
-        });
+      final results = await Future.wait([
+        _empRepo.getEmployees(branchId: branchId).catchError(
+          (Object _) => <Map<String, dynamic>>[],
+        ),
+        _shiftRepo.getShifts(branchId: branchId).catchError(
+          (Object _) => <ApiShiftModel>[],
+        ),
+        _shiftRepo.getTemplates().catchError(
+          (Object _) => <Map<String, dynamic>>[],
+        ),
+        _shiftRepo.getShiftSummary(branchId: branchId),
+      ]);
+      // Cấu hình chấm công là dữ liệu phụ: lỗi đọc cấu hình không được làm hỏng
+      // cả màn lịch, nhưng vẫn phải báo ra chứ không lặng lẽ dùng mặc định.
+      Map<String, dynamic> cfg = {};
+      String? configError;
+      try {
+        cfg = await _attRepo.getConfig();
+      } catch (e) {
+        configError = e is ApiException ? e.message : 'Không đọc được cấu hình chấm công';
       }
-    } catch (_) {
-      // Chỉ dùng API thật: khi lỗi/offline giữ danh sách rỗng để hiện empty-state.
-      if (mounted) {
-        setState(() {
-          _apiEmployees = [];
-          _apiShifts = [];
-        });
-      }
+      if (!mounted || version != _loadVersion) return;
+      final grace = cfg['gracePeriodMinutes'];
+      final window = cfg['checkoutWindowMinutes'];
+      setState(() {
+        _apiEmployees = (results[0] as List).cast<Map<String, dynamic>>();
+        _apiShifts = (results[1] as List).cast<ApiShiftModel>();
+        _apiTemplates = (results[2] as List).cast<Map<String, dynamic>>();
+        _shiftSummary = (results[3] as List).cast<Map<String, dynamic>>();
+        if (grace is int) _gracePeriodMinutes = grace;
+        // API cũ chưa trả trường này thì giữ 60 phút theo mặc định backend.
+        if (window is int) _checkoutWindowMinutes = window;
+        _loadError = configError;
+      });
+    } catch (e) {
+      if (!mounted || version != _loadVersion) return;
+      // Giữ dữ liệu lần trước và báo lỗi, không âm thầm hiện lịch trống.
+      setState(() => _loadError =
+          e is ApiException ? e.message : 'Không tải được lịch làm việc');
     }
   }
 
   bool _matchesDate(String dateStr, DateTime target) {
     if (dateStr.isEmpty) return false;
-    final clean = dateStr.trim();
-    if (RegExp(r'^\d{4}-\d{2}-\d{2}').hasMatch(clean)) {
-      final y = target.year.toString().padLeft(4, '0');
-      final m = target.month.toString().padLeft(2, '0');
-      final d = target.day.toString().padLeft(2, '0');
-      return clean.startsWith('$y-$m-$d');
+    // Đọc được mọi định dạng (DD/MM/YYYY, ISO yyyy-MM-dd, dd-MM-yyyy, kèm giờ).
+    final d = parseVnDate(dateStr);
+    if (d != null) {
+      return d.year == target.year && d.month == target.month && d.day == target.day;
     }
-    final d = target.day.toString().padLeft(2, '0');
-    final m = target.month.toString().padLeft(2, '0');
-    final y = target.year.toString().padLeft(4, '0');
-    return clean.startsWith('$d/$m/$y') || clean.startsWith('$d-$m-$y') || clean.startsWith('$d/$m') || clean.startsWith('$d-$m');
+    // Dữ liệu cũ chỉ có dd/MM: so ngày/tháng, bỏ qua năm.
+    final legacy = RegExp(r'^(\d{1,2})[/-](\d{1,2})$').firstMatch(dateStr.trim());
+    if (legacy != null) {
+      return int.tryParse(legacy.group(1)!) == target.day &&
+          int.tryParse(legacy.group(2)!) == target.month;
+    }
+    return false;
   }
 
   DateTime _getMonday(DateTime date) {
@@ -159,67 +230,96 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
   String _getWeekRange(int offset) {
     final monday = _thisWeekMonday.add(Duration(days: offset * 7));
     final sunday = monday.add(const Duration(days: 6));
-    final monStr = '${monday.day.toString().padLeft(2, '0')}/${monday.month.toString().padLeft(2, '0')}';
-    final sunStr = '${sunday.day.toString().padLeft(2, '0')}/${sunday.month.toString().padLeft(2, '0')}';
-    return '$monStr - $sunStr';
+    return '${vnDate(monday)} - ${vnDate(sunday)}';
+  }
+
+  String _calcShiftStatus(DateTime dayDate, String startTime, String endTime) {
+    final today = DateTime(_today.year, _today.month, _today.day);
+    final target = DateTime(dayDate.year, dayDate.month, dayDate.day);
+    if (target.isBefore(today)) return 'completed';
+    if (target.isAfter(today)) return 'upcoming';
+
+    if (startTime.isEmpty || endTime.isEmpty) return 'upcoming';
+
+    int toMinutes(String timeStr) {
+      final parts = (timeStr.isEmpty ? '00:00' : timeStr).split(':');
+      final h = int.tryParse(parts[0]) ?? 0;
+      final m = parts.length > 1 ? (int.tryParse(parts[1]) ?? 0) : 0;
+      return h * 60 + m;
+    }
+
+    final now = DateTime.now();
+    final nowMinutes = now.hour * 60 + now.minute;
+    final startMin = toMinutes(startTime);
+    var endMin = toMinutes(endTime);
+    if (endMin <= startMin) endMin += 1440;
+
+    if (nowMinutes >= endMin) return 'completed';
+    if (nowMinutes < startMin) return 'upcoming';
+    return 'in_progress';
   }
 
   List<GeneralDayModel> _getGeneralWeekData(int offset) {
     final monday = _thisWeekMonday.add(Duration(days: offset * 7));
-    final List<String> dayShortNames = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+    const dayNames = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+    final names = {
+      for (final template in _apiTemplates)
+        template['id']: template['name']?.toString() ?? 'Ca làm việc',
+    };
+    final employees = {for (final employee in _apiEmployees) employee['id']: employee};
 
-    // Chỉ dùng API thật. Khi API rỗng thì trả về tuần rỗng
-    // (danh sách ca rỗng cho 7 ngày, UI đã có empty-state 'Không có ca làm việc nào').
-    return List.generate(7, (i) {
-      final dayDate = monday.add(Duration(days: i));
-      final isToday = dayDate.year == _today.year && dayDate.month == _today.month && dayDate.day == _today.day;
-      final isPast = dayDate.isBefore(_today);
-      final dateStr = '${dayDate.day.toString().padLeft(2, '0')}/${dayDate.month.toString().padLeft(2, '0')}';
-
-      final shiftsForDay = _apiShifts.where((s) => _matchesDate(s.date, dayDate)).toList();
-      final Map<String, List<ApiShiftModel>> grouped = {};
-      for (final s in shiftsForDay) {
-        final key = '${s.scheduledStart}-${s.scheduledEnd}-${s.template}';
-        grouped.putIfAbsent(key, () => []).add(s);
-      }
-
-      final dayShifts = <GeneralShiftModel>[];
-      for (final entry in grouped.entries) {
-        final first = entry.value.first;
-        final staffList = <StaffInShift>[];
-        for (final s in entry.value) {
-          if (s.employeeId != null && s.employeeId!.isNotEmpty) {
-            final emp = _apiEmployees.firstWhere(
-              (e) => (e['id']?.toString() == s.employeeId || e['email']?.toString() == s.employeeId || e['employeeCode']?.toString() == s.employeeId),
-              orElse: () => <String, dynamic>{'name': s.employeeId, 'role': 'Nhân viên'},
+    return List.generate(7, (index) {
+      final dayDate = monday.add(Duration(days: index));
+      final dayShifts = _shiftSummary
+          .where((summary) => _matchesDate(summary['workDate'] as String, dayDate))
+          .map((summary) {
+          final templateId = summary['templateId'];
+          final start = summary['scheduledStart'] as String;
+          final end = summary['scheduledEnd'] as String;
+          final detailedShifts = {
+            for (final shift in _apiShifts)
+              if (!shift.isCancelled &&
+                  shift.templateId == templateId &&
+                  shift.employeeId?.isNotEmpty == true &&
+                  _matchesDate(shift.workDate, dayDate))
+                shift.employeeId!: shift,
+          };
+          final roster = (summary['staff'] as List?)?.cast<Map<String, dynamic>>() ??
+              [
+                for (final employeeId in detailedShifts.keys)
+                  {'id': employeeId, 'name': employees[employeeId]?['name']},
+              ];
+          final staffList = roster.map((member) {
+            final employeeId = member['id'] as String;
+            final employee = employees[employeeId];
+            final shift = detailedShifts[employeeId];
+            final checkIn = shift?.checkIn ?? '';
+            return StaffInShift(
+              id: employeeId,
+              name: member['name']?.toString() ?? 'Nhân viên',
+              role: employee?['role']?.toString() ?? employee?['position']?.toString() ?? 'Nhân viên',
+              checkInStatus: checkIn.isEmpty ? 'not_yet' : 'checked_in',
+              checkInTime: checkIn,
+              checkOutTime: shift?.checkOut ?? '',
+              phone: employee?['phone']?.toString() ?? '',
+              shiftId: shift?.id ?? '',
+              attendanceStatus: shift?.attendanceState ?? '',
             );
-            final name = emp['name']?.toString() ?? 'Nhân viên';
-            final role = emp['role']?.toString() ?? (emp['position']?.toString() ?? 'Nhân viên');
-            final phone = emp['phone']?.toString() ?? '—';
-            staffList.add(StaffInShift(
-              id: emp['id']?.toString() ?? (s.employeeId ?? ''),
-              name: name,
-              role: role,
-              checkInStatus: isPast || isToday ? 'checked_in' : 'not_yet',
-              checkInTime: first.scheduledStart,
-              phone: phone,
-            ));
-          }
-        }
-        dayShifts.add(GeneralShiftModel(
-          id: first.id,
-          shiftName: first.template,
-          startTime: first.scheduledStart,
-          endTime: first.scheduledEnd,
-          status: isPast ? 'completed' : (isToday ? 'in_progress' : 'upcoming'),
-          staffList: staffList,
-        ));
-      }
-
+          }).toList();
+          return GeneralShiftModel(
+            id: templateId as String,
+            shiftName: names[templateId] ?? 'Ca làm việc',
+            startTime: start,
+            endTime: end,
+            status: _calcShiftStatus(dayDate, start, end),
+            staffList: staffList,
+            staffCount: staffList.length,
+          );
+        }).toList();
       return GeneralDayModel(
-        dayOfWeek: dayShortNames[i],
-        date: dateStr,
-        isToday: isToday,
+        dayOfWeek: dayNames[index],
+        date: vnDate(dayDate),
+        isToday: dayDate == _today,
         shifts: dayShifts,
       );
     });
@@ -273,18 +373,6 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
           icon: const FaIcon(FontAwesomeIcons.chevronLeft, size: 20, color: AppColors.textPrimary),
           onPressed: () => Navigator.pop(context),
         ),
-        actions: [
-          IconButton(
-            icon: const FaIcon(FontAwesomeIcons.calendarDay, color: AppColors.primary),
-            tooltip: 'Về hôm nay',
-            onPressed: () {
-              setState(() {
-                _weekOffset = 0; // Tuần này
-                _selectedDayIndex = (_today.weekday - 1).clamp(0, 6);
-              });
-            },
-          ),
-        ],
       ),
       body: Column(
         children: [
@@ -295,7 +383,7 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
               final day = weekDays[index];
               return {
                 'label': day.dayOfWeek,
-                'day': int.tryParse(day.date.split('/')[0]) ?? 0,
+                'day': parseVnDate(day.date)?.day ?? 0,
                 'isToday': day.isToday,
                 'dotColor': day.isToday ? AppColors.primary : Colors.grey.shade300,
               };
@@ -315,13 +403,35 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
                 physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.all(16.0),
                 children: [
+                if (_loadError != null)
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: AppColors.error.withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: AppColors.error.withValues(alpha: 0.3)),
+                    ),
+                    child: Row(
+                      children: [
+                        const FaIcon(FontAwesomeIcons.triangleExclamation, size: 16, color: AppColors.error),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            _loadError!,
+                            style: const TextStyle(fontSize: 12.5, color: AppColors.error),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Row(
                       children: [
                         Text(
-                          '${selectedDay.dayOfWeek}, Ngày ${selectedDay.date}/${DateTime.now().year}',
+                          '${selectedDay.dayOfWeek}, Ngày ${toVnDate(selectedDay.date)}',
                           style: const TextStyle(
                             fontSize: 16,
                             fontWeight: FontWeight.bold,
@@ -351,9 +461,11 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
                   ],
                 ),
                 const SizedBox(height: 4),
-                const Text(
-                  'Chạm vào từng ca để xem danh sách nhân viên phân công',
-                  style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                Text(
+                  UserScope.currentUser(context)?.isAdmin == true && _loadedBranchId == null
+                      ? 'Số người được phân công theo ca trên toàn công ty'
+                      : 'Số người được phân công theo ca tại chi nhánh',
+                  style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
                 ),
                 const SizedBox(height: 12),
 
@@ -400,7 +512,7 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
     if (shift.status == 'completed') {
       statusColor = AppColors.success;
       statusText = 'Đã hoàn thành';
-    } else if (shift.status == 'active') {
+    } else if (shift.status == 'active' || shift.status == 'in_progress') {
       statusColor = Colors.blue;
       statusText = 'Đang diễn ra';
     } else {
@@ -434,6 +546,7 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
         children: [
           // Header Ca làm (Clickable để xổ xuống danh sách nhân viên)
           InkWell(
+            borderRadius: BorderRadius.circular(16),
             onTap: () => _toggleShiftExpand(shift.id),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -522,12 +635,12 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
 
           // Phần xổ xuống: Danh sách các nhân viên trong ca
           if (isExpanded) ...[
-            const Divider(height: 1, thickness: 1, color: Color(0xFFF1F5F9)),
+            const Divider(height: 1, thickness: 1, color: AppColors.border),
             Container(
               width: double.infinity,
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
               decoration: const BoxDecoration(
-                color: Color(0xFFF8FAFC),
+                color: AppColors.surfaceSubtle,
                 borderRadius: BorderRadius.vertical(bottom: Radius.circular(15)),
               ),
               child: shift.staffList.isEmpty
@@ -535,7 +648,7 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
                       child: Padding(
                         padding: EdgeInsets.symmetric(vertical: 16),
                         child: Text(
-                          'Trống',
+                          'Không có thông tin nhân viên trong phạm vi xem',
                           style: TextStyle(
                             fontSize: 13,
                             color: AppColors.textSecondary,
@@ -550,12 +663,11 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
                         Padding(
                           padding: const EdgeInsets.only(left: 2, top: 2, bottom: 8),
                           child: Text(
-                            'Nhân viên trong ca (${shift.staffCount} người):',
+                            'Nhân viên trong ca (${shift.staffCount} người)',
                             style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textSecondary),
                           ),
                         ),
-                        ...shift.staffList.asMap().entries.map((entry) {
-                          final staff = entry.value;
+                        ...shift.staffList.map((staff) {
                           return _buildStaffItemTile(staff, shift, day);
                         }),
                       ],
@@ -568,7 +680,28 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
   }
 
   Widget _buildStaffItemTile(StaffInShift staff, GeneralShiftModel shift, GeneralDayModel day) {
-    final isForgot = staff.checkInStatus == 'not_yet' && !day.isToday;
+    // Quên chấm công: Chưa chấm công mà ngày đã qua, HOẶC hôm nay đã qua giờ bắt đầu ca
+    final isForgot = staff.checkInStatus == 'not_yet' && (() {
+      if (shift.status == 'completed') return true;
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
+      final parsedDay = parseVnDate(day.date);
+      if (parsedDay == null) return false;
+      final dayDate = DateTime(parsedDay.year, parsedDay.month, parsedDay.day);
+      if (dayDate.isBefore(today)) return true;
+      if (dayDate.isAfter(today)) return false;
+
+      // Hôm nay: kiểm tra đã qua giờ bắt đầu ca chưa
+      final startStr = shift.timeRange.split('-')[0].trim();
+      final partsStart = startStr.split(':');
+      if (partsStart.length < 2) return false;
+      final sh = int.tryParse(partsStart[0]) ?? 0;
+      final sm = int.tryParse(partsStart[1]) ?? 0;
+      final nowMinutes = now.hour * 60 + now.minute;
+      final startMinutes = sh * 60 + sm;
+      return nowMinutes >= startMinutes;
+    })();
+
     bool isLate = false;
     if (staff.checkInStatus == 'checked_in') {
       final startStr = shift.timeRange.split('-')[0].trim();
@@ -579,25 +712,32 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
         final sm = int.tryParse(partsStart[1]) ?? 0;
         final ch = int.tryParse(partsCheck[0]) ?? 0;
         final cm = int.tryParse(partsCheck[1]) ?? 0;
-        isLate = ch * 60 + cm - (sh * 60 + sm) > 5;
+        isLate = ch * 60 + cm - (sh * 60 + sm) > _gracePeriodMinutes;
       }
     }
-    Color checkInColor = staff.checkInStatus == 'checked_in'
-        ? (isLate ? Colors.orange.shade700 : AppColors.success)
-        : (staff.checkInStatus == 'in_progress' ? Colors.orange : (isForgot ? Colors.red : Colors.grey));
+    // Ca bị bỏ qua vì quên chốt ra (status 'missed', checkOut = null): không
+    // được tính công, chỉ Admin/Manager bổ sung được.
+    final bool isSkipped = staff.isSkippedCheckout;
 
-    String checkInLabel = staff.checkInStatus == 'checked_in'
-        ? (isLate ? 'Trễ' : 'Đúng giờ')
-        : (staff.checkInStatus == 'in_progress' ? 'Đang trong ca' : (isForgot ? 'Quên chấm công' : 'Chưa chấm công'));
+    Color checkInColor = isSkipped
+        ? Colors.red.shade700
+        : staff.checkInStatus == 'checked_in'
+            ? (isLate ? Colors.orange.shade700 : AppColors.success)
+            : (staff.checkInStatus == 'in_progress' ? Colors.orange : (isForgot ? Colors.red : Colors.grey));
+
+    String checkInLabel = isSkipped
+        ? 'Bỏ qua ca'
+        : staff.checkInStatus == 'checked_in'
+            ? (isLate ? 'Trễ' : 'Đúng giờ')
+            : (staff.checkInStatus == 'in_progress' ? 'Đang trong ca' : (isForgot ? 'Quên chấm công' : 'Chưa chấm công'));
 
     // Phân quyền xem chi tiết ca:
     // - Admin hoặc Manager: xem chi tiết ca của mọi nhân viên.
     // - Nhân viên: chỉ được xem chi tiết ca của chính mình, KHÔNG được xem ca của người khác.
     final currentUser = UserScope.currentUser(context);
     final bool canManage = UserScope.canManage(context);
-    final bool isOwnShift = currentUser != null &&
-        currentUser.name.trim().toLowerCase() == staff.name.trim().toLowerCase();
-    final bool canViewDetail = canManage || isOwnShift;
+    final bool isOwnShift = currentUser?.employeeId == staff.id;
+    final bool canViewDetail = staff.shiftId.isNotEmpty && (canManage || isOwnShift);
 
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
@@ -607,31 +747,7 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
         side: BorderSide(color: Colors.grey.shade200),
       ),
       child: InkWell(
-        onTap: canViewDetail
-            ? () => _showStaffShiftDetail(staff, shift, day)
-            : () {
-                ScaffoldMessenger.of(context).hideCurrentSnackBar();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: const Row(
-                      children: [
-                        FaIcon(FontAwesomeIcons.lock, color: Colors.white, size: 18),
-                        SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            'Chỉ Quản trị viên và Quản lý mới có quyền xem chi tiết ca của nhân viên khác.',
-                            style: TextStyle(fontSize: 13),
-                          ),
-                        ),
-                      ],
-                    ),
-                    backgroundColor: const Color(0xFF334155),
-                    behavior: SnackBarBehavior.floating,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                    duration: const Duration(seconds: 2),
-                  ),
-                );
-              },
+        onTap: canViewDetail ? () => _showStaffShiftDetail(staff, shift, day) : null,
         borderRadius: BorderRadius.circular(12),
         child: Padding(
           padding: const EdgeInsets.all(12),
@@ -690,47 +806,49 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 6,
-                            height: 6,
-                            decoration: BoxDecoration(shape: BoxShape.circle, color: checkInColor),
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            checkInLabel,
-                            style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: checkInColor),
+                  if (canViewDetail)
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 6,
+                              height: 6,
+                              decoration: BoxDecoration(shape: BoxShape.circle, color: checkInColor),
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              checkInLabel,
+                              style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: checkInColor),
+                            ),
+                          ],
+                        ),
+                        if (staff.phone.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          InkWell(
+                            onTap: () => _callStaff(staff),
+                            borderRadius: BorderRadius.circular(4),
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  FaIcon(FontAwesomeIcons.phone, size: 12, color: AppColors.primary),
+                                  SizedBox(width: 3),
+                                  Text('Gọi', style: TextStyle(fontSize: 10.5, color: AppColors.primary, fontWeight: FontWeight.bold)),
+                                ],
+                              ),
+                            ),
                           ),
                         ],
-                      ),
-                      const SizedBox(height: 4),
-                      InkWell(
-                        onTap: () => _callStaff(staff),
-                        borderRadius: BorderRadius.circular(4),
-                        child: const Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 2, vertical: 1),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              FaIcon(FontAwesomeIcons.phone, size: 12, color: AppColors.primary),
-                              SizedBox(width: 3),
-                              Text('Gọi', style: TextStyle(fontSize: 10.5, color: AppColors.primary, fontWeight: FontWeight.bold)),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(width: 6),
-                  if (canViewDetail)
-                    const FaIcon(FontAwesomeIcons.chevronRight, size: 18, color: AppColors.textSecondary)
-                  else
-                    FaIcon(FontAwesomeIcons.lock, size: 15, color: Colors.grey.shade400),
+                      ],
+                    ),
+                  if (canViewDetail) ...[
+                    const SizedBox(width: 6),
+                    const FaIcon(FontAwesomeIcons.chevronRight, size: 18, color: AppColors.textSecondary),
+                  ],
                 ],
               ),
             ],
@@ -740,42 +858,21 @@ class _GeneralScheduleScreenState extends State<GeneralScheduleScreen> {
     );
   }
 
-  void _showStaffShiftDetail(StaffInShift staff, GeneralShiftModel shift, GeneralDayModel day) {
+  Future<void> _showStaffShiftDetail(StaffInShift staff, GeneralShiftModel shift, GeneralDayModel day) async {
     final currentUser = UserScope.currentUser(context);
     final bool canManage = UserScope.canManage(context);
-    final bool isOwnShift = currentUser != null &&
-        currentUser.name.trim().toLowerCase() == staff.name.trim().toLowerCase();
+    final bool isOwnShift = currentUser?.employeeId == staff.id;
+    if (staff.shiftId.isEmpty || (!canManage && !isOwnShift)) return;
 
-    if (!canManage && !isOwnShift) {
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: const Row(
-            children: [
-              FaIcon(FontAwesomeIcons.lock, color: Colors.white, size: 18),
-              SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Chỉ Quản trị viên và Quản lý mới có quyền xem chi tiết ca của nhân viên khác.',
-                  style: TextStyle(fontSize: 13),
-                ),
-              ),
-            ],
-          ),
-          backgroundColor: const Color(0xFF334155),
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-          duration: const Duration(seconds: 2),
-        ),
-      );
-      return;
-    }
-
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (context) => StaffGeneralShiftDetailScreen(staff: staff, shift: shift, day: day),
-      ),
-    );
+    final changed = await context.push<bool>('/schedule/staff-detail', extra: {
+      'staff': staff,
+      'shift': shift,
+      'day': day,
+      'gracePeriodMinutes': _gracePeriodMinutes,
+      'checkoutWindowMinutes': _checkoutWindowMinutes,
+    });
+    // Màn chi tiết đã ghi/bỏ ghi công (hủy ca, chấm công, bổ sung) thì tải lại
+    // để danh sách chung không hiển thị trạng thái cũ.
+    if (changed == true && mounted) await _loadGeneralData();
   }
 }

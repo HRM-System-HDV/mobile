@@ -1,22 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+import 'package:go_router/go_router.dart';
 import '../../core/constants/colors.dart';
+import '../../core/config/permissions.dart';
 import '../../core/widgets/branch_selector.dart';
 import '../../core/models/user.dart';
-import '../schedule/general.dart';
-import '../salary/salary.dart';
-import 'monitor.dart';
-import '../approvals/approvals.dart';
-import '../wifi_config/wifi.dart';
-import '../leave_request/leave.dart';
-import '../schedule/registration.dart';
-import '../attendance/adjustment.dart';
-import '../salary/advance.dart';
-import '../news/news.dart';
-import '../regulations/regulations.dart';
-import '../home/help.dart';
-import '../schedule/assignment.dart';
-import 'tasks.dart';
 
 class OperationsScreen extends StatelessWidget {
   final UserModel currentUser;
@@ -24,12 +12,7 @@ class OperationsScreen extends StatelessWidget {
 
   const OperationsScreen({
     super.key,
-    this.currentUser = const UserModel(
-      name: 'Nguyễn Thu Hà',
-      email: 'nhanvien@company.com',
-      role: 'staff',
-      roleTitle: 'Nhân viên',
-    ),
+    required this.currentUser,
     this.onReturnHome,
   });
 
@@ -37,6 +20,11 @@ class OperationsScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final bool isAdmin = currentUser.isAdmin;
     final bool canManage = currentUser.canManage;
+    // Danh sách thẻ lấy theo bảng quyền kRoleRestrictedRoutes, không bấm thủ
+    // công từng `isAdmin`/`canManage`: tính năng nào web ẩn là mobile ẩn, thay
+    // vì hiện thẻ rồi báo "không có quyền" sau khi chạm.
+    final bool showAdminGroup = canAccessRoute(currentUser, '/tasks/monitor');
+    final bool showWifiConfig = canAccessRoute(currentUser, '/wifi');
 
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -45,9 +33,9 @@ class OperationsScreen extends StatelessWidget {
         centerTitle: true,
         elevation: 0,
         automaticallyImplyLeading: false,
-        title: Text(
-          canManage ? 'Danh mục tác vụ quản trị' : 'Danh mục tác vụ nhân sự',
-          style: const TextStyle(
+        title: const Text(
+          'Tác vụ',
+          style: TextStyle(
             color: AppColors.textPrimary,
             fontWeight: FontWeight.bold,
             fontSize: 18,
@@ -61,82 +49,64 @@ class OperationsScreen extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         children: [
           // ── CỤM 1: QUẢN TRỊ (Chỉ hiển thị cho Quản trị viên & Quản lý) ──
-          if (canManage) ...[
+          if (showAdminGroup) ...[
             _buildSubGroupLabel(
               'Quản trị',
               FontAwesomeIcons.userShield,
               AppColors.primary,
             ),
             _buildFeatureCard(
-              title: 'Giám sát nhân sự trực tiếp',
-              subtitle: 'Theo dõi nhân viên đang có mặt trong ca và chấm công thực tế',
+              title: isAdmin ? 'Nhân sự toàn công ty' : 'Nhân sự chi nhánh',
               icon: FontAwesomeIcons.users,
               iconColor: Colors.indigo,
               badgeText: isAdmin ? 'Toàn hệ thống' : 'Chi nhánh',
               badgeColor: Colors.indigo,
               onTap: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (context) => const StaffMonitorScreen()),
-                );
+                context.push('/tasks/monitor');
               },
             ),
             _buildFeatureCard(
-              title: 'Phê duyệt yêu cầu nhân sự',
-              subtitle: 'Duyệt đơn đổi ca, nghỉ phép, bổ sung công và tạm ứng',
+              title: isAdmin ? 'Phê duyệt yêu cầu' : 'Duyệt yêu cầu chi nhánh',
               icon: FontAwesomeIcons.circleCheck,
               iconColor: Colors.orange.shade800,
               badgeText: 'Chờ duyệt',
               badgeColor: Colors.orange.shade800,
               onTap: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (context) => const ShiftRequestScreen()),
-                );
+                context.push('/approvals');
               },
             ),
             _buildFeatureCard(
-              title: 'Xếp ca',
-              subtitle: 'Phân công ca làm việc theo ngày, quản lý nhân sự trực ca & lặp lại',
+              title: 'Phân ca làm việc',
               icon: FontAwesomeIcons.calendarPlus,
               iconColor: AppColors.primary,
               badgeText: 'Xếp ca',
               badgeColor: AppColors.primary,
               onTap: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (context) => ShiftAssignmentScreen(currentUser: currentUser)),
-                );
+                context.push('/schedule/assignment', extra: currentUser);
               },
             ),
             _buildFeatureCard(
-              title: 'Giao việc & Quản lý nhiệm vụ',
-              subtitle: 'Giao việc trực tiếp cho nhân sự và theo dõi tiến độ hoàn thành',
+              title: 'Giao việc & Nhiệm vụ',
               icon: FontAwesomeIcons.listCheck,
               iconColor: AppColors.primary,
               badgeText: 'Giao việc',
               badgeColor: AppColors.primary,
               onTap: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (context) => TaskListScreen(currentUser: currentUser)),
-                );
+                context.push('/tasks', extra: currentUser);
               },
             ),
-            _buildFeatureCard(
-              title: 'Cấu hình Wi-Fi chấm công',
-              subtitle: 'Thiết lập danh sách SSID Wi-Fi xác thực chấm công',
-              icon: FontAwesomeIcons.wifi,
-              iconColor: Colors.teal.shade700,
-              badgeText: 'Wi-Fi Check',
-              badgeColor: Colors.teal.shade700,
-              onTap: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (context) => const WifiConfigScreen()),
-                );
-              },
-            ),
+            // Cấu hình Wi-Fi là tính năng hệ thống, manager không thấy (như web).
+            if (showWifiConfig)
+              _buildFeatureCard(
+                title: 'Cấu hình Wi-Fi',
+                icon: FontAwesomeIcons.wifi,
+                iconColor: Colors.teal.shade700,
+                badgeText: 'Wi-Fi Check',
+                badgeColor: Colors.teal.shade700,
+                onTap: () {
+                  context.push('/wifi');
+                },
+              ),
             const SizedBox(height: 14),
           ],
 
@@ -144,62 +114,46 @@ class OperationsScreen extends StatelessWidget {
           _buildSubGroupLabel(
             'Lịch làm việc',
             FontAwesomeIcons.calendarDays,
-            const Color(0xFF1976D2),
+            AppColors.infoBlue,
           ),
           _buildFeatureCard(
             title: 'Lịch làm việc chung',
-            subtitle: 'Xem lịch phân công ca toàn bộ chi nhánh',
             icon: FontAwesomeIcons.calendarDays,
             iconColor: Colors.blue,
             badgeText: 'Chi nhánh',
             badgeColor: Colors.blue,
             onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (context) => const GeneralScheduleScreen()),
-              );
+              context.push('/schedule/general');
             },
           ),
           _buildFeatureCard(
             title: 'Đăng ký ca làm việc',
-            subtitle: 'Đăng ký ca làm mong muốn cho tuần kế tiếp',
             icon: FontAwesomeIcons.calendarPlus,
-            iconColor: const Color(0xFF1A73E8),
+            iconColor: AppColors.infoBlue,
             badgeText: 'Tuần tới',
-            badgeColor: const Color(0xFF1A73E8),
+            badgeColor: AppColors.infoBlue,
             onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const ScheduleRegistrationScreen()),
-              );
+              context.push('/schedule/registration');
             },
           ),
           _buildFeatureCard(
             title: 'Đăng ký nghỉ phép',
-            subtitle: 'Tạo đơn xin nghỉ phép năm, nghỉ ốm, việc riêng',
             icon: FontAwesomeIcons.umbrellaBeach,
             iconColor: Colors.orange,
             badgeText: 'Phép năm',
             badgeColor: Colors.orange,
             onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const LeaveRequestScreen()),
-              );
+              context.push('/leave');
             },
           ),
           _buildFeatureCard(
-            title: 'Công việc cần làm theo ca',
-            subtitle: 'Xem danh sách nhiệm vụ được giao và quy trình theo ca',
+            title: 'Giao việc & Nhiệm vụ',
             icon: FontAwesomeIcons.listCheck,
-            iconColor: const Color(0xFF2563EB),
+            iconColor: AppColors.infoBlue,
             badgeText: 'Việc của tôi',
-            badgeColor: const Color(0xFF2563EB),
+            badgeColor: AppColors.infoBlue,
             onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => TaskListScreen(currentUser: currentUser)),
-              );
+              context.push('/tasks', extra: currentUser);
             },
           ),
           const SizedBox(height: 14),
@@ -208,20 +162,16 @@ class OperationsScreen extends StatelessWidget {
           _buildSubGroupLabel(
             'Chấm công',
             FontAwesomeIcons.clock,
-            const Color(0xFF00897B),
+            AppColors.successDark,
           ),
           _buildFeatureCard(
             title: 'Bổ sung / sửa chấm công',
-            subtitle: 'Gửi yêu cầu giải trình khi quên check-in / check-out',
             icon: FontAwesomeIcons.penToSquare,
             iconColor: Colors.teal,
             badgeText: 'Bù công',
             badgeColor: Colors.teal,
             onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const AttendanceAdjustmentScreen()),
-              );
+              context.push('/attendance/adjustment');
             },
           ),
           const SizedBox(height: 14),
@@ -230,34 +180,26 @@ class OperationsScreen extends StatelessWidget {
           _buildSubGroupLabel(
             'Lương',
             FontAwesomeIcons.moneyBill,
-            const Color(0xFF2E7D32),
+            AppColors.successDark,
           ),
           _buildFeatureCard(
-            title: 'Kỳ lương & Phiếu lương cá nhân',
-            subtitle: 'Xem chi tiết số công, giờ làm thực tế và thu nhập của tôi',
+            title: 'Kỳ lương',
             icon: FontAwesomeIcons.receipt,
-            iconColor: const Color(0xFF2E7D32),
+            iconColor: AppColors.successDark,
             badgeText: 'Phiếu lương',
-            badgeColor: const Color(0xFF2E7D32),
+            badgeColor: AppColors.successDark,
             onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const SalaryScreen()),
-              );
+              context.push('/salary');
             },
           ),
           _buildFeatureCard(
             title: 'Tạm ứng lương',
-            subtitle: 'Nộp yêu cầu tạm ứng trước kỳ tính lương',
             icon: FontAwesomeIcons.wallet,
-            iconColor: const Color(0xFFFB8C00),
+            iconColor: AppColors.warningDark,
             badgeText: 'Tạm ứng',
-            badgeColor: const Color(0xFFFB8C00),
+            badgeColor: AppColors.warningDark,
             onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const SalaryAdvanceScreen()),
-              );
+              context.push('/salary/advance');
             },
           ),
           const SizedBox(height: 14),
@@ -266,34 +208,26 @@ class OperationsScreen extends StatelessWidget {
           _buildSubGroupLabel(
             'Truyền thông',
             FontAwesomeIcons.bullhorn,
-            const Color(0xFFE53935),
+            AppColors.error,
           ),
           _buildFeatureCard(
-            title: 'Bảng tin nội bộ',
-            subtitle: 'Xem thông báo chung, lịch nghỉ lễ và khen thưởng',
+            title: 'Bảng tin & Thông báo',
             icon: FontAwesomeIcons.newspaper,
             iconColor: Colors.blueGrey,
             badgeText: 'Bản tin',
             badgeColor: Colors.blueGrey,
             onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => NewsScreen(currentUser: currentUser)),
-              );
+              context.push('/news', extra: currentUser);
             },
           ),
           _buildFeatureCard(
-            title: 'Nội quy công ty',
-            subtitle: 'Sổ tay quy định giờ giấc, tác phong và chế độ phúc lợi',
+            title: 'Nội quy & Quy định',
             icon: FontAwesomeIcons.gavel,
-            iconColor: const Color(0xFF6A1B9A),
+            iconColor: AppColors.primary,
             badgeText: 'Nội quy',
-            badgeColor: const Color(0xFF6A1B9A),
+            badgeColor: AppColors.primary,
             onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const CompanyRegulationsScreen()),
-              );
+              context.push('/regulations', extra: currentUser);
             },
           ),
           const SizedBox(height: 14),
@@ -302,20 +236,16 @@ class OperationsScreen extends StatelessWidget {
           _buildSubGroupLabel(
             'Hướng dẫn',
             FontAwesomeIcons.circleQuestion,
-            const Color(0xFF0288D1),
+            AppColors.info,
           ),
           _buildFeatureCard(
             title: 'Câu hỏi thường gặp & Trợ giúp',
-            subtitle: 'Hướng dẫn chấm công, quy trình đổi ca và hỗ trợ nhân sự',
             icon: FontAwesomeIcons.circleQuestion,
-            iconColor: const Color(0xFF0288D1),
+            iconColor: AppColors.info,
             badgeText: 'FAQ',
-            badgeColor: const Color(0xFF0288D1),
+            badgeColor: AppColors.info,
             onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const FaqHelpScreen()),
-              );
+              context.push('/help');
             },
           ),
           const SizedBox(height: 30),
@@ -341,7 +271,7 @@ class OperationsScreen extends StatelessWidget {
 
   Widget _buildFeatureCard({
     required String title,
-    required String subtitle,
+    String? subtitle,
     required FaIconData icon,
     required Color iconColor,
     required String badgeText,
@@ -359,7 +289,7 @@ class OperationsScreen extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(14),
         child: Container(
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
           decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14)),
           child: Row(
             children: [
@@ -379,10 +309,26 @@ class OperationsScreen extends StatelessWidget {
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(title, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: AppColors.textPrimary)),
-                    const SizedBox(height: 3),
-                    Text(subtitle, style: const TextStyle(fontSize: 11.5, color: AppColors.textSecondary)),
+                    Text(
+                      title,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 14,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    if (subtitle != null && subtitle.trim().isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        subtitle,
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),

@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import '../../core/constants/colors.dart';
+import '../../core/network/api_client.dart';
 import '../../core/state/user_scope.dart';
+import '../../core/utils/date_format.dart';
 import '../leave_request/leave_repository.dart';
+import '../schedule/shift_repository.dart';
 
 class AdjustmentItem {
   final String id;
@@ -27,7 +30,9 @@ class AdjustmentItem {
 }
 
 class AttendanceAdjustmentScreen extends StatefulWidget {
-  const AttendanceAdjustmentScreen({super.key});
+  final LeaveRepository? leaveRepository;
+  final ShiftRepository? shiftRepository;
+  const AttendanceAdjustmentScreen({super.key, this.leaveRepository, this.shiftRepository});
 
   @override
   State<AttendanceAdjustmentScreen> createState() => _AttendanceAdjustmentScreenState();
@@ -36,45 +41,98 @@ class AttendanceAdjustmentScreen extends StatefulWidget {
 class _AttendanceAdjustmentScreenState extends State<AttendanceAdjustmentScreen> {
   bool _isLoading = false;
   final List<AdjustmentItem> _items = [];
+  List<ApiShiftModel> _shifts = [];
+  String? _loadError;
+  String? _lastUserId;
 
   @override
-  void initState() {
-    super.initState();
-    _loadData();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final uid = UserScope.currentUser(context)?.employeeId;
+    if (_lastUserId != uid) {
+      _lastUserId = uid;
+      _loadData();
+    }
   }
 
   Future<void> _loadData() async {
     setState(() => _isLoading = true);
+    final uid = UserScope.currentUser(context)?.employeeId;
+
+    // Chọn dòng ca được phân công để gửi sourceShiftId chính xác.
+    List<ApiShiftModel> shifts = _shifts;
+    String? shiftError;
     try {
-      final requests = await LeaveRepository().getRequests();
+      if (uid == null || uid.isEmpty) {
+        throw const ApiException('NO_EMPLOYEE', 'Tài khoản chưa gắn hồ sơ nhân sự', 400);
+      }
+      shifts = await (widget.shiftRepository ?? ShiftRepository()).getShifts(employeeId: uid);
+    } catch (e) {
+      shiftError = e is ApiException ? e.message : 'Không tải được lịch làm việc';
+    }
+
+    try {
+      final requests = await (widget.leaveRepository ?? LeaveRepository()).getRequests(employeeId: uid);
       final supps = requests.where((r) => r.type == 'work_supplement').toList();
       if (mounted) {
         setState(() {
+          _shifts = shifts;
           _items.clear();
           for (final r in supps) {
+            // Dữ liệu đề nghị có cấu trúc; chỉ đọc content cho đơn cũ.
+            final inMatch = RegExp(r'Vào:\s*([^,.]+)').firstMatch(r.content);
+            final outMatch = RegExp(r'Ra:\s*([^,.]+)').firstMatch(r.content);
+            final reasonMatch = RegExp(r'Lý do:\s*(.*)', dotAll: true).firstMatch(r.content);
             _items.add(AdjustmentItem(
               id: r.id,
-              date: r.createdAt != null && r.createdAt!.length >= 10
-                  ? r.createdAt!.substring(0, 10)
-                  : 'Hôm nay',
+              date: (r.createdAt ?? '').trim().isEmpty ? '—' : toVnDate(r.createdAt),
               shiftName: r.title,
-              checkIn: '--:--',
-              checkOut: '--:--',
-              reason: r.content,
+              checkIn: r.requestedCheckIn != null ? toVnDateTime(r.requestedCheckIn) : inMatch?.group(1)?.trim() ?? '—',
+              checkOut: r.requestedCheckOut != null ? toVnDateTime(r.requestedCheckOut) : outMatch?.group(1)?.trim() ?? '—',
+              reason: reasonMatch != null ? reasonMatch.group(1)!.trim() : r.content,
               status: r.status,
               createdAt: r.createdAt ?? '',
             ));
           }
+          _loadError = shiftError;
         });
       }
-    } catch (_) {}
-    if (mounted) setState(() => _isLoading = false);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _shifts = shifts;
+          _loadError = e is ApiException ? e.message : 'Không tải được danh sách yêu cầu';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
   }
 
+  void _showError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        backgroundColor: AppColors.error,
+        content: Text('❌ $message'),
+        duration: const Duration(seconds: 3),
+      ),
+    );
+  }
+
+
   void _showCreateModal() {
-    String selectedShift = 'Ca Sáng (08:00 - 12:00)';
-    final inController = TextEditingController(text: '08:00');
-    final outController = TextEditingController(text: '12:00');
+    final shifts = _shifts.where((s) => !s.isCancelled).toList();
+    if (shifts.isEmpty) {
+      _showError('Chưa có ca được phân công để bổ sung chấm công.');
+      return;
+    }
+    String selectedShift = shifts.first.id;
+    String labelFor(ApiShiftModel shift) =>
+        '${toVnDate(shift.workDate)} (${shift.timeLabel})';
+
+    final inController = TextEditingController();
+    final outController = TextEditingController();
     final reasonController = TextEditingController();
 
     showModalBottomSheet(
@@ -116,8 +174,11 @@ class _AttendanceAdjustmentScreenState extends State<AttendanceAdjustmentScreen>
                 contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                 border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
               ),
-              items: ['Ca Sáng (08:00 - 12:00)', 'Ca Chiều (12:00 - 18:00)', 'Ca Tối (18:00 - 22:30)']
-                  .map((s) => DropdownMenuItem(value: s, child: Text(s, style: const TextStyle(fontSize: 14))))
+              items: shifts
+                  .map((shift) => DropdownMenuItem(
+                        value: shift.id,
+                        child: Text(labelFor(shift), style: const TextStyle(fontSize: 14)),
+                      ))
                   .toList(),
               onChanged: (val) => selectedShift = val!,
             ),
@@ -177,21 +238,61 @@ class _AttendanceAdjustmentScreenState extends State<AttendanceAdjustmentScreen>
             ElevatedButton(
               onPressed: () async {
                 final reason = reasonController.text.trim();
+                final inTime = inController.text.trim();
+                final outTime = outController.text.trim();
                 if (reason.isEmpty) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Vui lòng nhập lý do giải trình')),
-                  );
+                  _showError('Vui lòng nhập lý do giải trình');
+                  return;
+                }
+                final hhmm = RegExp(r'^(?:[01]?\d|2[0-3]):[0-5]\d$');
+                if (!hhmm.hasMatch(inTime) || !hhmm.hasMatch(outTime)) {
+                  _showError('Nhập giờ vào/ra đúng định dạng HH:mm');
                   return;
                 }
                 final user = UserScope.currentUser(context);
-                final empId = user?.id ?? '';
-                if (empId.isEmpty) return;
+                final empId = user?.employeeId ?? '';
+                if (empId.isEmpty) {
+                  _showError('Không xác định được nhân sự đang đăng nhập');
+                  return;
+                }
+                final shift = shifts.firstWhere((s) => s.id == selectedShift);
+                final workDate = parseVnDate(shift.workDate);
+                if (workDate == null) {
+                  _showError('Không xác định được ngày làm việc của ca');
+                  return;
+                }
+                DateTime instant(String hm) {
+                  final parts = hm.split(':').map(int.parse).toList();
+                  var result = DateTime(workDate.year, workDate.month, workDate.day, parts[0], parts[1]);
+                  final start = shift.scheduledStart.split(':').map(int.parse).toList();
+                  if (shift.scheduledEnd.compareTo(shift.scheduledStart) < 0 &&
+                      parts[0] * 60 + parts[1] < start[0] * 60 + start[1]) {
+                    result = result.add(const Duration(days: 1));
+                  }
+                  return result;
+                }
+                final checkIn = instant(inTime);
+                var checkOut = instant(outTime);
+                if (checkOut.isBefore(checkIn)) {
+                  if (shift.scheduledEnd.compareTo(shift.scheduledStart) >= 0) {
+                    _showError('Giờ ra phải sau giờ vào');
+                    return;
+                  }
+                  checkOut = checkOut.add(const Duration(days: 1));
+                }
+                if (checkIn.isAfter(DateTime.now()) || checkOut.isAfter(DateTime.now())) {
+                  _showError('Không thể đề nghị chấm công trong tương lai');
+                  return;
+                }
                 try {
-                  await LeaveRepository().createRequest({
+                  await (widget.leaveRepository ?? LeaveRepository()).createRequest({
                     'type': 'work_supplement',
-                    'title': 'Bổ sung chấm công: $selectedShift',
-                    'content': 'Vào: ${inController.text.trim()}, Ra: ${outController.text.trim()}. Lý do: $reason',
+                    'title': 'Bổ sung chấm công: ${labelFor(shift)}',
+                    'content': 'Vào: $inTime, Ra: $outTime. Lý do: $reason',
                     'employeeId': empId,
+                    'sourceShiftId': shift.id,
+                    'requestedCheckIn': checkIn.toUtc().toIso8601String(),
+                    'requestedCheckOut': checkOut.toUtc().toIso8601String(),
                   });
                   if (modalCtx.mounted) {
                     Navigator.pop(modalCtx);
@@ -205,13 +306,7 @@ class _AttendanceAdjustmentScreenState extends State<AttendanceAdjustmentScreen>
                   );
                   _loadData();
                 } catch (e) {
-                  if (!mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      backgroundColor: AppColors.error,
-                      content: Text('❌ Gửi yêu cầu thất bại: $e'),
-                    ),
-                  );
+                  _showError('Gửi yêu cầu thất bại: ${e is ApiException ? e.message : e}');
                 }
               },
               style: ElevatedButton.styleFrom(
@@ -254,38 +349,33 @@ class _AttendanceAdjustmentScreenState extends State<AttendanceAdjustmentScreen>
               const LinearProgressIndicator(),
               const SizedBox(height: 12),
             ],
-            Container(
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: const Color(0xFFF0FDF4),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: const Color(0xFFBBF7D0)),
-              ),
-              child: const Row(
-                children: [
-                  FaIcon(FontAwesomeIcons.circleCheck, color: Color(0xFF16A34A), size: 22),
-                  SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      'Đơn giải trình hợp lệ sẽ được Quản lý chi nhánh duyệt và cập nhật công ca vào bảng lương tháng.',
-                      style: TextStyle(fontSize: 12.5, color: Color(0xFF15803D), height: 1.3),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 18),
-            const Text('Danh sách yêu cầu bổ sung công', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppColors.textPrimary)),
-            const SizedBox(height: 10),
             if (_items.isEmpty && !_isLoading)
               Container(
                 padding: const EdgeInsets.symmetric(vertical: 36),
                 alignment: Alignment.center,
-                child: const Column(
+                child: Column(
                   children: [
-                    FaIcon(FontAwesomeIcons.clockRotateLeft, size: 36, color: Colors.grey),
-                    SizedBox(height: 10),
-                    Text('Chưa có yêu cầu bổ sung công nào', style: TextStyle(color: AppColors.textSecondary, fontSize: 13.5)),
+                    FaIcon(
+                      _loadError != null ? FontAwesomeIcons.cloudBolt : FontAwesomeIcons.clockRotateLeft,
+                      size: 36,
+                      color: _loadError != null ? AppColors.error : Colors.grey,
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      _loadError ?? 'Chưa có yêu cầu bổ sung công nào',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: _loadError != null ? AppColors.error : AppColors.textSecondary,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                    if (_loadError != null) ...[
+                      const SizedBox(height: 6),
+                      const Text(
+                        'Kéo xuống để thử lại.',
+                        style: TextStyle(color: AppColors.textSecondary, fontSize: 12),
+                      ),
+                    ],
                   ],
                 ),
               )
@@ -314,9 +404,15 @@ class _AttendanceAdjustmentScreenState extends State<AttendanceAdjustmentScreen>
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(item.shiftName, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                Expanded(
+                  child: Text(
+                    item.shiftName,
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                  ),
+                ),
+                const SizedBox(width: 8),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                   decoration: BoxDecoration(
@@ -339,7 +435,7 @@ class _AttendanceAdjustmentScreenState extends State<AttendanceAdjustmentScreen>
             const SizedBox(height: 4),
             Text('Lý do: ${item.reason}', style: const TextStyle(fontSize: 12.5, color: AppColors.textSecondary)),
             const SizedBox(height: 6),
-            Text('Gửi lúc: ${item.createdAt}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
+            Text('Gửi lúc: ${item.createdAt.trim().isEmpty ? '—' : toVnDateTime(item.createdAt)}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
           ],
         ),
       ),
